@@ -22,12 +22,14 @@ import com.hitomatito.redmagicooler.model.RGBConfig
 import com.hitomatito.redmagicooler.data.ProfileRepository
 import com.hitomatito.redmagicooler.data.ThermalTelemetry
 import com.hitomatito.redmagicooler.ble.CoolerBleManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.core.content.edit
 import kotlin.math.abs
@@ -36,6 +38,20 @@ import kotlin.math.abs
  * Servicio de primer plano para control automático del cooler
  * Permite monitoreo continuo sin mantener la app abierta
  */
+/**
+ * Estado completo de la notificación: temperatura cruda para lo que lee el usuario
+ * y señal suavizada del controlador como información secundaria. Evita el antiguo
+ * par `status`/`temp` ambiguo que mezclaba ambos conceptos.
+ */
+private data class NotificationState(
+    val status: String,
+    val speed: Int,
+    val rawTempC: Float,
+    val rawLabel: String,
+    val controlTempC: Float,
+    val level: ThermalMonitor.TempLevel,
+)
+
 class CoolerService : Service() {
     companion object {
         private const val TAG = "CoolerService"
@@ -68,6 +84,7 @@ class CoolerService : Service() {
     }
     
     private var thermalDataCollectionJob: Job? = null
+    private var calibrationJob: Job? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val thermalTelemetry by lazy { ThermalTelemetry(this) }
     // La conexión GATT y la detección viven en CoolerBleManager (propietario único).
@@ -75,6 +92,11 @@ class CoolerService : Service() {
     private val isConnected: Boolean
         get() = CoolerBleManager.state.value == CoolerBleManager.ConnectionState.CONNECTED
     @Volatile private var currentTemp = 0f
+    // Lectura cruda para la notificación (la tarjeta usa su propio flujo de UI).
+    @Volatile private var currentRawTemp = 0f
+    @Volatile private var rawTempLabel = "Piel"
+    @Volatile private var notificationStatus = "Modo automático"
+    private var notificationSnapshotJob: Job? = null
     // currentSpeed/lastCommandedSpeed se escriben desde el colector de eventos BLE y
     // se leen/escriben desde el colector térmico (Dispatchers.Default, multi-hilo):
     // @Volatile por el mismo criterio que los flags del watchdog del motor BLE.
@@ -88,6 +110,8 @@ class CoolerService : Service() {
     private var lastNotificationTime = 0L
     private var lastNotifiedSpeed = -1
     private var lastNotifiedTemp = -1f
+    private var lastNotifiedStatus = ""
+    private var lastNotifiedLevel: ThermalMonitor.TempLevel? = null
     private var currentSpeedFromRead = -1 // Para almacenar resultado de lecturas BLE
     private var lastLoggedRecommendedSpeed = -1
     
@@ -112,12 +136,13 @@ class CoolerService : Service() {
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
-            createNotification("Iniciando...", currentSpeed, currentTemp),
+            createNotification(currentNotificationState("Iniciando...", currentSpeed)),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         )
         
         // Monitor térmico único compartido con la actividad
         ThermalMonitorManager.initialize(this)
+        startNotificationSampling()
         ThermalMonitorManager.setNoisePreference(activeProfile?.noisePreference ?: 50)
         CoolerBleManager.init(this)
         observeBleEvents()
@@ -126,14 +151,26 @@ class CoolerService : Service() {
         // CRÍTICO: Solo conectar si hay un perfil configurado
         if (activeProfile != null) {
             logDebug("Perfil cargado: ${activeProfile?.displayName}, iniciando reconexión automática")
-            activeProfile?.let { p -> CoolerBleManager.requestReconnect(p.macAddress, p.deviceType) }
+            activeProfile?.let { p ->
+                CoolerBleManager.setPersistentReconnect(true, p.macAddress, p.deviceType)
+                reconnectIfFree(p.macAddress, p.deviceType)
+            }
             startThermalMonitoring()
         } else {
             logDebug("No hay perfil configurado, esperando configuracion desde MainActivity")
-            updateNotification("Esperando configuración...", 0, 0f)
+            updateNotification(currentNotificationState("Esperando configuración...", 0))
         }
     }
     
+    /** Reanuda el enlace solo si otro comandante no tiene el GATT en vuelo. */
+    private fun reconnectIfFree(mac: String, type: CoolerDeviceType) {
+        if (CoolerBleManager.isBusyWith(mac)) {
+            logDebug("Enlace en curso con $mac: se reutiliza sin reconectar")
+            return
+        }
+        CoolerBleManager.requestReconnect(mac, type)
+    }
+
     /** Traduce los eventos del motor BLE al estado/notificaciones del servicio. */
     private fun observeBleEvents() {
         serviceScope.launch {
@@ -151,7 +188,7 @@ class CoolerService : Service() {
                             CoolerBleManager.applyPendingRGB(cfg)
                             pendingRGBConfig = null
                         }
-                        updateNotification("Conectado", currentSpeed, currentTemp)
+                        updateNotification(currentNotificationState("Conectado"))
                     }
                     is CoolerBleManager.BleEvent.Disconnected -> {
                         logDebug("Cooler desconectado (status=${event.status})")
@@ -161,7 +198,7 @@ class CoolerService : Service() {
                         activeProfile?.let { p ->
                             ProfileRepository.getInstance(this@CoolerService).updateConnectionState(p.id, false)
                         }
-                        updateNotification("Desconectado", currentSpeed, currentTemp)
+                        updateNotification(currentNotificationState("Desconectado"))
                     }
                     is CoolerBleManager.BleEvent.FanSpeedChanged -> {
                         currentSpeed = event.percent
@@ -175,7 +212,7 @@ class CoolerService : Service() {
                     }
                     is CoolerBleManager.BleEvent.ConnectionFailed -> {
                         Log.e(TAG, "Error de conexión BLE: ${event.reason}")
-                        updateNotification("Error: ${event.reason}", currentSpeed, currentTemp)
+                        updateNotification(currentNotificationState("Error: ${event.reason}"))
                     }
                     is CoolerBleManager.BleEvent.DiscoveryRetry -> {
                         logDebug("Reintentando descubrimiento de servicios (${event.attempt}/${event.max})...")
@@ -281,16 +318,22 @@ class CoolerService : Service() {
                             logDebug("Conectando al dispositivo del perfil: $deviceMac")
                             activeProfile?.let { p -> CoolerBleManager.connectByMac(p.macAddress, p.deviceType) }
                         }
+                        // Solo el modo auto mantiene vivo el guardia de reconexión.
+                        CoolerBleManager.setPersistentReconnect(
+                            enabled = true,
+                            macAddress = activeProfile?.macAddress,
+                            deviceType = activeProfile?.deviceType,
+                        )
                         // Realizar calibración inicial después de conectar
                         performInitialCalibration()
                         startThermalMonitoring()
                     } else {
                         Log.e(TAG, "Tipo de dispositivo invalido recibido: $deviceTypeName")
-                        updateNotification("Error: Perfil inválido", 0, 0f)
+                        updateNotification(currentNotificationState("Error: Perfil inválido", 0))
                     }
                 } else {
                     Log.e(TAG, "Informacion de perfil incompleta en ACTION_START_AUTO")
-                    updateNotification("Error: Sin perfil", 0, 0f)
+                    updateNotification(currentNotificationState("Error: Sin perfil", 0))
                 }
             }
             ACTION_STOP_AUTO -> {
@@ -299,7 +342,9 @@ class CoolerService : Service() {
                  // Detener monitoreo térmico automático; el monitor compartido sigue alimentando la UI
                 thermalDataCollectionJob?.cancel()
                 thermalDataCollectionJob = null
-                
+                cancelCalibration()
+                CoolerBleManager.setPersistentReconnect(false)
+
                 // Desconectar el motor BLE de forma intencional (cancela reintentos)
                 CoolerBleManager.disconnect()
                 
@@ -383,7 +428,10 @@ class CoolerService : Service() {
 
                         // Solo iniciar conexión si hay perfil configurado
                         if (activeProfile != null) {
-                            activeProfile?.let { p -> CoolerBleManager.requestReconnect(p.macAddress, p.deviceType) }
+                            activeProfile?.let { p ->
+                                CoolerBleManager.setPersistentReconnect(true, p.macAddress, p.deviceType)
+                                reconnectIfFree(p.macAddress, p.deviceType)
+                            }
                             startThermalMonitoring()
                         }
                     }
@@ -431,6 +479,12 @@ class CoolerService : Service() {
         // no la cerramos aquí para que la app pueda seguir usándola tras salir del servicio.
         thermalDataCollectionJob?.cancel()
         thermalDataCollectionJob = null
+        notificationSnapshotJob?.cancel()
+        notificationSnapshotJob = null
+        cancelCalibration()
+        // Si el perfil sigue activo el servicio fue matado por el sistema y el
+        // modo auto continúa: se conserva el guardia. Si no, se apaga.
+        if (activeProfile == null) CoolerBleManager.setPersistentReconnect(false)
         serviceScope.cancel()
     }
     
@@ -455,7 +509,9 @@ class CoolerService : Service() {
             clearActiveProfileState()
             thermalDataCollectionJob?.cancel()
             thermalDataCollectionJob = null
-            updateNotification("Manual (sin conexión)", currentSpeed, currentTemp)
+            cancelCalibration()
+            CoolerBleManager.setPersistentReconnect(false)
+            updateNotification(currentNotificationState("Manual (sin conexión)"))
             serviceScope.launch {
                 delay(2000)
                 if (targetStartId != null) stopSelf(targetStartId) else stopSelf()
@@ -475,11 +531,13 @@ class CoolerService : Service() {
                 clearActiveProfileState()
                 
                 // Actualizar notificación
-                updateNotification("Modo Manual", currentSpeed, currentTemp)
+                updateNotification(currentNotificationState("Modo Manual"))
                 
                 // Detener monitoreo térmico automático; el monitor compartido sigue alimentando la UI
                 thermalDataCollectionJob?.cancel()
                 thermalDataCollectionJob = null
+                cancelCalibration()
+                CoolerBleManager.setPersistentReconnect(false)
                 
                 // Opcional: detener el servicio después de cambiar a manual
                 // El servicio puede seguir activo para mantener la conexión
@@ -491,7 +549,7 @@ class CoolerService : Service() {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Excepción al cambiar a modo manual: ${e.message}", e)
-            updateNotification("Error: ${e.message}", currentSpeed, currentTemp)
+            updateNotification(currentNotificationState("Error: ${e.message}"))
         }
     }
     
@@ -513,60 +571,48 @@ class CoolerService : Service() {
         }
     }
     
-    private fun createNotification(status: String, speed: Int, temp: Float): Notification {
-        val stopIntent = Intent(this, CoolerService::class.java).apply {
-            action = ACTION_STOP_AUTO
-        }
+    private fun createNotification(state: NotificationState): Notification {
+        val stopIntent = Intent(this, CoolerService::class.java).apply { action = ACTION_STOP_AUTO }
         val stopPendingIntent = PendingIntent.getService(
-            this, 0, stopIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        
-        val manualIntent = Intent(this, CoolerService::class.java).apply {
-            action = ACTION_SWITCH_TO_MANUAL
-        }
+        val manualIntent = Intent(this, CoolerService::class.java).apply { action = ACTION_SWITCH_TO_MANUAL }
         val manualPendingIntent = PendingIntent.getService(
-            this, 1, manualIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            this, 1, manualIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        
         val openIntent = Intent(this, MainActivity::class.java)
         val openPendingIntent = PendingIntent.getActivity(
-            this, 0, openIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        
-        // Estado térmico con lectura válida: la notificación muestra temperatura y ventilador.
-        val isThermal = status in THERMAL_STATUSES
 
+        val isThermal = state.status in THERMAL_STATUSES
         val profileSuffix = activeProfile?.displayName?.let { " · $it" }.orEmpty()
-        val title: String
-        val contentText: String
-        if (isThermal) {
-            title = if (speed > 0) {
-                "${"%.1f".format(temp)} °C · Ventilador $speed%$profileSuffix"
-            } else {
-                "${"%.1f".format(temp)} °C · En reposo$profileSuffix"
-            }
-            contentText = "Modo automático · $status · Rampa " +
-                "${ThermalLogic.TEMP_SAFE}–${ThermalLogic.TEMP_CRITICAL} °C"
+        val rawText = "%.1f".format(state.rawTempC)
+        val title = if (isThermal) {
+            val fan = if (state.speed > 0) "Ventilador ${state.speed}%" else "En reposo"
+            "$rawText °C · $fan$profileSuffix"
         } else {
-            title = "Modo automático"
-            contentText = status
+            "Modo automático"
+        }
+        val contentText = if (isThermal) {
+            "${state.rawLabel} en directo · señal suavizada " +
+                "${"%.1f".format(state.controlTempC)} °C"
+        } else {
+            state.status
         }
 
-        // Vista personalizada compacta; al expandir se reutiliza (sin panel grande).
         val collapsed = RemoteViews(packageName, R.layout.notification_cooler_collapsed)
         if (isThermal) {
-            val tempText = "%.1f".format(temp)
-            collapsed.setTextViewText(R.id.notif_main, "$tempText °C · Ventilador $speed% · $status")
-            collapsed.setProgressBar(R.id.notif_progress, 100, speed, false)
-            val (avatar, fan) = when (status) {
-                "Normal" -> R.drawable.notif_avatar_ok to R.drawable.notif_fan_ok
-                "Tibio" -> R.drawable.notif_avatar_warm to R.drawable.notif_fan_warm
-                "Caliente" -> R.drawable.notif_avatar_hot to R.drawable.notif_fan_hot
-                "Critico" -> R.drawable.notif_avatar_critical to R.drawable.notif_fan_critical
-                else -> R.drawable.notif_avatar_idle to R.drawable.notif_fan_idle
+            collapsed.setTextViewText(
+                R.id.notif_main,
+                "$rawText °C · ${state.speed}% · ${state.rawLabel} directo",
+            )
+            collapsed.setProgressBar(R.id.notif_progress, 100, state.speed, false)
+            val (avatar, fan) = when (state.level) {
+                ThermalMonitor.TempLevel.SAFE -> R.drawable.notif_avatar_ok to R.drawable.notif_fan_ok
+                ThermalMonitor.TempLevel.WARM -> R.drawable.notif_avatar_warm to R.drawable.notif_fan_warm
+                ThermalMonitor.TempLevel.HOT -> R.drawable.notif_avatar_hot to R.drawable.notif_fan_hot
+                ThermalMonitor.TempLevel.CRITICAL -> R.drawable.notif_avatar_critical to R.drawable.notif_fan_critical
             }
             collapsed.setImageViewResource(R.id.notif_avatar, fan)
             try {
@@ -575,7 +621,7 @@ class CoolerService : Service() {
                 logDebug("No se pudo cambiar el avatar de la notificación: ${e.message}")
             }
         } else {
-            collapsed.setTextViewText(R.id.notif_main, "RedMagic Cooler · $status")
+            collapsed.setTextViewText(R.id.notif_main, "RedMagic Cooler · ${state.status}")
             collapsed.setProgressBar(R.id.notif_progress, 0, 0, true)
             collapsed.setImageViewResource(R.id.notif_avatar, R.drawable.notif_fan_idle)
             try {
@@ -585,7 +631,7 @@ class CoolerService : Service() {
             }
         }
 
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(contentText)
             .setSubText("RedMagic Cooler")
@@ -593,8 +639,8 @@ class CoolerService : Service() {
             .setColor(NOTIFICATION_COLOR)
             .setOngoing(true)
             .setShowWhen(false)
-            .setOnlyAlertOnce(true) // Solo alertar una vez, updates silenciosos
-            .setSilent(true) // Silenciosa para ahorrar recursos
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openPendingIntent)
@@ -603,31 +649,39 @@ class CoolerService : Service() {
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(collapsed)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
 
-        return builder.build()
+    private fun updateNotification(state: NotificationState) {
+        notificationStatus = state.status
+        // Las transiciones llegan por aquí sin pasar por el throttle; mantener el
+        // bookkeeping evita una segunda actualización idéntica en la próxima muestra.
+        lastNotifiedStatus = state.status
+        lastNotifiedLevel = state.level
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, createNotification(state))
     }
-    
-    private fun updateNotification(status: String, speed: Int, temp: Float) {
-        val notification = createNotification(status, speed, temp)
-        val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        notificationManager.notify(NOTIFICATION_ID, notification)
-    }
-    
-    private fun updateNotificationIfNeeded(status: String, speed: Int, temp: Float, forceUpdate: Boolean = false) {
-        val currentTime = System.currentTimeMillis()
-        val speedChanged = speed != lastNotifiedSpeed
-        val tempChangedSignificantly = abs(temp - lastNotifiedTemp) >= 1.0f
-        val timeLimitReached = currentTime - lastNotificationTime > 30000L
-        
-        // Actualizar si: 1) cambió velocidad, 2) temp cambió >1°C, 3) pasaron 30s, o 4) forzado
-        if (forceUpdate || speedChanged || tempChangedSignificantly || timeLimitReached) {
-            updateNotification(status, speed, temp)
-            lastNotificationTime = currentTime
-            lastNotifiedSpeed = speed
-            lastNotifiedTemp = temp
+
+    /** Throttle coordinado con el muestreo de 5 s: nunca más rápido que la lectura. */
+    private fun updateNotificationIfNeeded(state: NotificationState, forceUpdate: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val changed = abs(state.rawTempC - lastNotifiedTemp) >= 0.5f ||
+            state.speed != lastNotifiedSpeed ||
+            state.status != lastNotifiedStatus ||
+            state.level != lastNotifiedLevel ||
+            now - lastNotificationTime >= 10_000L
+        if (forceUpdate || changed) {
+            updateNotification(state)
+            lastNotificationTime = now
+            lastNotifiedSpeed = state.speed
+            lastNotifiedTemp = state.rawTempC
+            lastNotifiedStatus = state.status
+            lastNotifiedLevel = state.level
+        } else {
+            notificationStatus = state.status
         }
     }
-    
+
     /**
      * Lee la velocidad actual del cooler desde el dispositivo BLE
      * @return velocidad en porcentaje (0-100) o -1 si no se pudo leer
@@ -647,18 +701,38 @@ class CoolerService : Service() {
         return speed
     }
     
+    /** Cancela la calibración en curso: no debe escribir velocidad fuera del modo auto. */
+    private fun cancelCalibration() {
+        calibrationJob?.cancel()
+        calibrationJob = null
+    }
+
+    /** Ajuste inicial con el mismo gate que el bucle automático; solo refleja escrituras reales. */
+    private fun applyCalibrationSpeed(recommendedSpeed: Int, reason: String) {
+        if (!shouldWriteToCooler(recommendedSpeed, currentSpeed, lastCommandedSpeed)) return
+        logDebug("Aplicando ajuste inicial ($reason): $currentSpeed% → $recommendedSpeed%")
+        if (setFanSpeed(recommendedSpeed)) currentSpeed = recommendedSpeed
+    }
+
     /**
      * Realiza calibración inicial al activar modo automático
      * Obtiene datos térmicos y velocidad actual del cooler inmediatamente
      */
     private fun performInitialCalibration() {
-        serviceScope.launch {
+        cancelCalibration()
+        calibrationJob = serviceScope.launch {
             try {
                 logDebug("Iniciando calibración inicial del modo automático...")
-                
+
                 // Esperar 2 segundos para que la conexión BLE se estabilice
                 delay(2000L)
-                
+                // delay puede completarse justo antes de la cancelación y la corrutina
+                // reanudarse fuera del modo auto: comprobar estado tras el suspension point.
+                if (!isActive || activeProfile?.isAutoMode != true) {
+                    logDebug("Calibración cancelada: el modo automático ya no está activo")
+                    return@launch
+                }
+
                 // Obtener la instantánea térmica más reciente del monitor compartido
                 val thermalData = ThermalMonitorManager.currentFreshData()
                 currentTemp = thermalData.maxTemp
@@ -681,28 +755,26 @@ class CoolerService : Service() {
                                 ThermalMonitor.TempLevel.HOT -> "Caliente"
                                 ThermalMonitor.TempLevel.CRITICAL -> "Critico"
                             }
-                            updateNotificationIfNeeded(tempStatus, currentSpeed, currentTemp)
+                            updateNotificationIfNeeded(currentNotificationState(tempStatus, currentSpeed, thermalData.maxTemp))
                             
                             // Si la velocidad recomendada es significativamente diferente, aplicar ajuste inicial
                             val recommendedSpeed = thermalData.recommendedSpeed
                             if (abs(recommendedSpeed - currentSpeed) >= 15) {
-                                logDebug("Aplicando ajuste inicial: $currentSpeed% → $recommendedSpeed%")
-                                setFanSpeed(recommendedSpeed)
+                                applyCalibrationSpeed(recommendedSpeed, "lectura del cooler")
                             } else {
                                 logDebug("Velocidad actual ($currentSpeed%) está cerca de la recomendada ($recommendedSpeed%), manteniendo")
                             }
                         } else {
                             logDebug("No se pudo leer velocidad actual del cooler, usando velocidad recomendada")
-                            // Usar velocidad recomendada como inicial
-                            val recommendedSpeed = thermalData.recommendedSpeed
-                            setFanSpeed(recommendedSpeed)
-                            currentSpeed = recommendedSpeed
+                            applyCalibrationSpeed(thermalData.recommendedSpeed, "sin lectura")
                         }
+                    } catch (e: CancellationException) {
+                        // La cancelación (manual/stop/destroy) nunca debe caer en el
+                        // fallback: relanzarla evita escribir velocidad tras salir de auto.
+                        throw e
                     } catch (e: Exception) {
                         logDebug("Error leyendo velocidad actual: ${e.message}, usando velocidad recomendada")
-                        val recommendedSpeed = thermalData.recommendedSpeed
-                        setFanSpeed(recommendedSpeed)
-                        currentSpeed = recommendedSpeed
+                        applyCalibrationSpeed(thermalData.recommendedSpeed, "error de lectura")
                     }
                 } else {
                     logDebug("Cooler no conectado, esperando conexión para calibración")
@@ -710,11 +782,45 @@ class CoolerService : Service() {
                 
                 logDebug("Calibración inicial completada")
                 
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 logDebug("Error en calibración inicial: ${e.message}")
             }
         }
     }
+
+    /** Muestreo de sensores de la notificación, con dueño en el servicio (5 s). */
+    private fun startNotificationSampling() {
+        notificationSnapshotJob?.cancel()
+        notificationSnapshotJob = serviceScope.launch {
+            while (isActive) {
+                ThermalMonitorManager.currentUiSnapshot()?.let { snapshot ->
+                    currentRawTemp = if (snapshot.skinTempC > 0f) {
+                        snapshot.skinTempC
+                    } else {
+                        snapshot.batteryTempC
+                    }
+                    rawTempLabel = if (snapshot.skinTempC > 0f) "Piel" else "Batería"
+                    updateNotificationIfNeeded(currentNotificationState())
+                }
+                delay(5_000)
+            }
+        }
+    }
+
+    private fun currentNotificationState(
+        status: String = notificationStatus,
+        speed: Int = currentSpeed,
+        controlTempC: Float = currentTemp,
+    ): NotificationState = NotificationState(
+        status = status,
+        speed = speed,
+        rawTempC = currentRawTemp,
+        rawLabel = rawTempLabel,
+        controlTempC = controlTempC,
+        level = tempLevelForSignal(currentRawTemp),
+    )
 
     private fun startThermalMonitoring() {
         // Solo la controladora automática consume el estado compartido; la UI tiene su propio colector.
@@ -752,19 +858,19 @@ class CoolerService : Service() {
                 }
                 
                 // Actualizar notificación (se actualizará automáticamente si hay cambios significativos)
-                updateNotificationIfNeeded(tempStatus, currentSpeed, currentTemp)
+                updateNotificationIfNeeded(currentNotificationState(tempStatus, currentSpeed, data.maxTemp))
             } else {
-                updateNotificationIfNeeded("Esperando conexión", 0, currentTemp)
+                updateNotificationIfNeeded(currentNotificationState("Esperando conexión", 0, data.maxTemp))
             }
             }
         }
     }
     
     @Suppress("DEPRECATION")
-    private fun setFanSpeed(speed: Int) {
+    private fun setFanSpeed(speed: Int): Boolean {
         if (!CoolerBleManager.setFanSpeed(speed)) {
             logDebug("Saltando ajuste de velocidad: no conectado")
-            return
+            return false
         }
         val clamped = speed.coerceIn(0, 100)
         val rawValue = CoolerBleConstants.percentageToRaw(clamped)
@@ -781,10 +887,11 @@ class CoolerService : Service() {
                 currentTemp >= ThermalMonitor.TEMP_WARM -> "Tibio"
                 else -> "Normal"
             }
-            updateNotification(tempStatus, currentSpeed, currentTemp)
+            updateNotification(currentNotificationState(tempStatus, currentSpeed, currentTemp))
             lastNotifiedSpeed = currentSpeed
-            lastNotifiedTemp = currentTemp
+            lastNotifiedTemp = currentRawTemp
         }
+        return true
     }
     
     /**

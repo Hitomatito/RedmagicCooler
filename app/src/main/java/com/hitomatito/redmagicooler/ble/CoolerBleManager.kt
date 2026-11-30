@@ -27,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -55,6 +56,8 @@ object CoolerBleManager {
     private const val TAG = "CoolerBleManager"
     private const val SCAN_TIMEOUT_MS = 20000L
     private const val MAX_RECONNECT_ATTEMPTS = 5
+    /** Guardia de baja frecuencia cuando el modo automático sigue activo. */
+    private const val PERSISTENT_RECONNECT_INTERVAL_MS = 60_000L
     private const val DISCOVERY_TIMEOUT_MS = 10000L
     private const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
     private const val PREFS_DEAD_OBJECT = "cooler_ble_prefs"
@@ -187,6 +190,13 @@ object CoolerBleManager {
     @Volatile
     private var scanIsReconnectAttempt = false
     private var reconnectJob: Job? = null
+    // Solo el servicio en modo auto activa la reconexión persistente; en manual
+    // el usuario reconecta a mano y el motor no consume batería en segundo plano.
+    @Volatile
+    private var persistentReconnectEnabled = false
+    private var persistentReconnectJob: Job? = null
+    @Volatile
+    private var suppressReconnectOnce = false
 
     val connectedDevice: CoolerDevice? get() = connectedCoolerDevice
     @Volatile private var discoveryTimedOutFlag = false
@@ -241,6 +251,9 @@ object CoolerBleManager {
         val adapter = bluetoothManager?.adapter
         if (adapter == null || !adapter.isEnabled) {
             Log.e(TAG, "Bluetooth desactivado o no disponible")
+            // Sin evento la cadena de reintentos moriría en silencio. El guardia
+            // del modo auto reintentará cuando Bluetooth vuelva a estar activo.
+            _events.tryEmit(BleEvent.ConnectionFailed("Bluetooth desactivado"))
             return false
         }
         val scanner = adapter.bluetoothLeScanner ?: run {
@@ -381,6 +394,8 @@ object CoolerBleManager {
 
     /** Desconexión intencional. Cancela reintentos. */
     fun disconnect() {
+        persistentReconnectJob?.cancel()
+        persistentReconnectJob = null
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectAttempts = MAX_RECONNECT_ATTEMPTS // bloquea reintentos
@@ -417,6 +432,49 @@ object CoolerBleManager {
         _fanSpeedPercent.value = -1
         discoveryTimeoutJob?.cancel()
         discoveryTimeoutJob = null
+    }
+
+    /**
+     * Activa el guardia de reconexión de baja frecuencia solo mientras el modo
+     * automático está activo. Tras agotar los 5 intentos o encontrar Bluetooth
+     * apagado, el guardia vuelve a intentar cada minuto sin consumo apreciable.
+     */
+    fun setPersistentReconnect(
+        enabled: Boolean,
+        macAddress: String? = null,
+        deviceType: CoolerDeviceType? = null,
+    ) {
+        persistentReconnectEnabled = enabled
+        if (enabled && macAddress != null && deviceType != null) {
+            scanTargetMac = macAddress
+            scanTargetType = deviceType
+        }
+        if (enabled) {
+            if (persistentReconnectJob?.isActive != true) armPersistentRetry()
+        } else {
+            persistentReconnectJob?.cancel()
+            persistentReconnectJob = null
+        }
+    }
+
+    private fun armPersistentRetry() {
+        persistentReconnectJob?.cancel()
+        persistentReconnectJob = scope.launch {
+            while (isActive && persistentReconnectEnabled) {
+                delay(PERSISTENT_RECONNECT_INTERVAL_MS)
+                if (!persistentReconnectEnabled || isHealthy() ||
+                    _state.value != ConnectionState.DISCONNECTED
+                ) {
+                    continue
+                }
+                val mac = scanTargetMac
+                val type = scanTargetType
+                if (mac != null && type != null) {
+                    Log.d(TAG, "Reintento persistente (auto) hacia $mac")
+                    requestReconnect(mac, type)
+                }
+            }
+        }
     }
 
     /** Reconexión solicitada externamente (p.ej. al restaurar estado tras recrear el servicio). */
@@ -619,7 +677,10 @@ object CoolerBleManager {
                     connectedCoolerDevice = null
                     if (!watchdogHandled) {
                         _events.tryEmit(BleEvent.Disconnected(status, willReconnect = !wasIntentional))
-                        if (!wasIntentional) {
+                        if (suppressReconnectOnce) {
+                            suppressReconnectOnce = false
+                            Log.d(TAG, "Reconexión suprimida: límite diario de DeadObject")
+                        } else if (!wasIntentional) {
                             scheduleReconnect()
                         }
                     }
@@ -958,6 +1019,13 @@ object CoolerBleManager {
         if (count >= MAX_DEAD_OBJECT_PER_DAY) {
             Log.e(TAG, "Límite diario de DeadObjectException alcanzado ($MAX_DEAD_OBJECT_PER_DAY)")
             _events.tryEmit(BleEvent.ConnectionFailed("El cooler se desconecta frecuentemente. Reinícialo o el Bluetooth."))
+            // El cierre del GATT puede entregar un STATE_DISCONNECTED tardío con
+            // status != success; sin esto esa callback reanudaría los reintentos.
+            suppressReconnectOnce = true
+            scope.launch {
+                delay(2_000)
+                suppressReconnectOnce = false
+            }
             closeGattInternal()
             return
         }
