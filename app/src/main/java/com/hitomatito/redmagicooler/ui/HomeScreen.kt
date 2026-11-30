@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -40,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -62,7 +64,6 @@ import androidx.compose.ui.unit.dp
 import com.hitomatito.redmagicooler.CoolerDeviceType
 import com.hitomatito.redmagicooler.model.CoolerProfile
 import kotlinx.coroutines.delay
-import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Pantalla principal: lista de coolers añadidos y acceso para añadir más.
@@ -77,13 +78,18 @@ fun HomeScreen(
     onMoveProfile: (String, Int) -> Unit,
     modifier: Modifier = Modifier,
     connectionError: String? = null,
-    onDismissError: () -> Unit = {}
+    onDismissError: () -> Unit = {},
+    undoMessage: String? = null,
+    undoToken: Int = 0,
+    onUndo: () -> Unit = {},
+    onDismissUndo: () -> Unit = {}
 ) {
-    LaunchedEffect(connectionError) {
-        if (connectionError != null) {
-            delay(8000L.milliseconds)
-            onDismissError()
-        }
+    // El aviso de conexión se cierra solo con una acción explícita, igual que en
+    // la pantalla de detalle: un error que desaparece solo no se puede leer.
+    LaunchedEffect(undoToken) {
+        if (undoToken == 0) return@LaunchedEffect
+        delay(5_000)
+        onDismissUndo()
     }
 
     val connectedCount = profiles.count { it.isConnected }
@@ -173,6 +179,48 @@ fun HomeScreen(
                     message = connectionError ?: "",
                     onDismiss = onDismissError
                 )
+            }
+
+            AnimatedVisibility(
+                visible = undoMessage != null,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(16.dp),
+                enter = if (reduceMotion) fadeIn() else slideInVertically { it } + fadeIn(),
+                exit = if (reduceMotion) fadeOut() else slideOutVertically { it } + fadeOut()
+            ) {
+                Card(
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.inverseSurface
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = undoMessage ?: "",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.inverseOnSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onUndo) {
+                            Text(
+                                text = "Deshacer",
+                                color = MaterialTheme.colorScheme.inverseOnSurface
+                            )
+                        }
+                        IconButton(onClick = onDismissUndo) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Cerrar aviso",
+                                tint = MaterialTheme.colorScheme.inverseOnSurface
+                            )
+                        }
+                    }
+                }
             }
         }
     }

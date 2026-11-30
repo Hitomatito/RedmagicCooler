@@ -31,10 +31,11 @@ class ThermalMonitor(
     companion object {
         private const val TAG = "ThermalMonitor"
 
-        const val TEMP_SAFE = ThermalLogic.TEMP_SAFE
-        const val TEMP_WARM = ThermalLogic.TEMP_WARM
-        const val TEMP_HOT = ThermalLogic.TEMP_HOT
-        const val TEMP_CRITICAL = ThermalLogic.TEMP_CRITICAL
+        // Ahora vienen del crate Rust: no pueden ser `const`.
+        val TEMP_SAFE = ThermalLogic.TEMP_SAFE
+        val TEMP_WARM = ThermalLogic.TEMP_WARM
+        val TEMP_HOT = ThermalLogic.TEMP_HOT
+        val TEMP_CRITICAL = ThermalLogic.TEMP_CRITICAL
 
         private const val DOZE_PAUSE_MS = 300_000L
         private const val ERROR_BACKOFF_MS = 30_000L
@@ -87,6 +88,8 @@ class ThermalMonitor(
         val riskConfirmed: Boolean = false,
         val zoneInventory: String = "",
         val noisePreference: Int = 50,
+        // elapsedRealtime() de la muestra; 0 significa "sin lectura todavía".
+        val sampleAtElapsedMs: Long = 0L,
     )
 
     enum class TempLevel {
@@ -146,6 +149,25 @@ class ThermalMonitor(
         val sample = sampleSensors()
         val decision = evaluate(sample, advance = false)
         return toThermalData(sample, decision, intervalCount)
+    }
+
+    /** Lectura puntual de sensores para la UI: cruda, sin EMA ni historial. */
+    fun readUiSnapshot(): UiThermalSnapshot {
+        val battery = readBatteryState()
+        val roles = aggregateZoneRoles(readThermalZoneReadings(), zoneProfile)
+        val status = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            getThermalStatus()
+        } else {
+            0
+        }
+        return UiThermalSnapshot(
+            skinTempC = roles[ThermalZoneRole.SKIN] ?: 0f,
+            batteryTempC = battery.temperature,
+            cpuTempC = roles[ThermalZoneRole.CPU] ?: 0f,
+            gpuTempC = roles[ThermalZoneRole.GPU] ?: 0f,
+            thermalStatus = status,
+            sampleAtElapsedMs = SystemClock.elapsedRealtime(),
+        )
     }
 
     private fun evaluate(sample: ThermalSample, advance: Boolean): ThermalDecision =
@@ -230,6 +252,7 @@ class ThermalMonitor(
             riskConfirmed = decision.isRiskConfirmed,
             zoneInventory = zoneInventory,
             noisePreference = noisePreferenceProvider().coerceIn(0, 100),
+            sampleAtElapsedMs = SystemClock.elapsedRealtime(),
         )
     }
 
@@ -259,8 +282,16 @@ class ThermalMonitor(
             thermalZoneCache.entries.map { it.key to it.value }
         }
 
+        // El control solo consume CPU/GPU/SKIN/SOC; el resto de zonas alimenta el
+        // texto de depuración. En release no se leen: el rol se resuelve por
+        // índice y tipo sin abrir el archivo, y se ahorra la mayoría de los
+        // accesos a sysfs de cada muestra.
+        val readAll = BuildConfig.DEBUG
         val readings = mutableListOf<ThermalZoneReading>()
         for ((index, entry) in cached) {
+            if (!readAll && resolveZoneRole(index, entry.type, zoneProfile) !in CONTROL_ZONE_ROLES) {
+                continue
+            }
             try {
                 val raw = entry.tempFile.readText().trim().toFloatOrNull() ?: continue
                 if (raw <= 0f) continue

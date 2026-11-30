@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -38,6 +39,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -86,10 +88,33 @@ fun OnboardingScreen(
     modifier: Modifier = Modifier
 ) {
     var pageIndex by remember { mutableIntStateOf(0) }
+    var showSkipConfirmation by remember { mutableStateOf(false) }
     val isLast = pageIndex == OnboardingPages.lastIndex
     val reduceMotion = rememberReduceMotion()
 
-    BackHandler { onFinish() }
+    // Atrás retrocede de página; en la primera pide confirmación antes de dar por
+    // completado el onboarding (y por tanto antes de lanzar los permisos).
+    BackHandler {
+        if (pageIndex > 0) {
+            pageIndex--
+        } else {
+            showSkipConfirmation = true
+        }
+    }
+
+    if (showSkipConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showSkipConfirmation = false },
+            title = { Text("Omitir la introducción") },
+            text = { Text("Se pedirán los permisos necesarios para buscar el cooler.") },
+            confirmButton = {
+                Button(onClick = onFinish) { Text("Omitir") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSkipConfirmation = false }) { Text("Cancelar") }
+            }
+        )
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,

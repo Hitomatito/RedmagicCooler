@@ -77,13 +77,8 @@ fun AddDeviceScreen(
         }
     }
 
-    // Igual que en HomeScreen: el aviso se retira solo para no tapar la lista.
-    LaunchedEffect(connectionError) {
-        if (connectionError != null) {
-            delay(8000.milliseconds)
-            onDismissError()
-        }
-    }
+    // El aviso de conexión se mantiene hasta que el usuario lo descarta, igual
+    // que en las otras pantallas: un error que se retira solo no se puede leer.
 
     val busy = isScanning || isConnecting
     val reduceMotion = rememberReduceMotion()

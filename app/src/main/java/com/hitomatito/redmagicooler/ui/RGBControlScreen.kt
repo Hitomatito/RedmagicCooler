@@ -21,7 +21,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -32,10 +31,12 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.hitomatito.redmagicooler.model.LightEffect
 import com.hitomatito.redmagicooler.model.RGBConfig
+import kotlinx.coroutines.delay
 
 /**
  * Contenido de la hoja modal de control de la iluminación RGB del cooler.
@@ -109,6 +111,20 @@ fun RGBControlSheet(
                 "fixed" -> onSetAlwaysBright(redValue, greenValue, blueValue)
             }
         }
+    }
+
+    // Una sola regla para toda la hoja: los efectos escriben al toque y el color
+    // se escribe cuando el gesto se asienta, igual que el slider de velocidad.
+    // La clave es el color: cambiar de efecto ya escribe por la tarjeta y no debe
+    // provocar una segunda escritura 250 ms después.
+    val latestEffect by rememberUpdatedState(selectedEffect)
+    val latestApplyColor by rememberUpdatedState(applyColor)
+    LaunchedEffect(redValue, greenValue, blueValue, isEffectivelyConnected) {
+        if (!isEffectivelyConnected ||
+            (latestEffect != "singleBreathing" && latestEffect != "fixed")
+        ) return@LaunchedEffect
+        delay(250)
+        latestApplyColor()
     }
 
     Column(
@@ -258,19 +274,7 @@ fun RGBControlSheet(
                         redValue = preset.red
                         greenValue = preset.green
                         blueValue = preset.blue
-                        if (isEffectivelyConnected) {
-                            when (selectedEffect) {
-                                "singleBreathing" -> onSetBreathSingleColor(
-                                    preset.red, preset.green, preset.blue
-                                )
-
-                                "fixed" -> onSetAlwaysBright(
-                                    preset.red, preset.green, preset.blue
-                                )
-                            }
-                        }
-                    },
-                    onApply = applyColor
+                    }
                 )
             }
 
@@ -288,7 +292,7 @@ private fun PreviewCard(
     rainbowSwatch: Brush,
     multiSwatch: Brush
 ) {
-    val offColor = MaterialTheme.colorScheme.inverseSurface
+    val offColor = MaterialTheme.colorScheme.surfaceContainer
     val fallbackColor = MaterialTheme.colorScheme.surfaceContainerHighest
     val brush = remember(effectKey, color, rainbowSwatch, multiSwatch, offColor, fallbackColor) {
         when (effectKey) {
@@ -354,8 +358,17 @@ private fun PreviewCard(
                         width = 1.dp,
                         color = MaterialTheme.colorScheme.outlineVariant,
                         shape = MaterialTheme.shapes.large
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (effectKey == "off") {
+                    Text(
+                        text = "Iluminación apagada",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-            )
+                }
+            }
         }
     }
 }
@@ -545,7 +558,6 @@ private fun ColorSection(
     onGreenChange: (Int) -> Unit,
     onBlueChange: (Int) -> Unit,
     onPresetSelected: (ColorPreset) -> Unit,
-    onApply: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -656,13 +668,15 @@ private fun ColorSection(
                 }
             }
 
-            Button(
-                onClick = onApply,
-                enabled = enabled,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Aplicar color")
-            }
+            Text(
+                text = if (enabled) {
+                    "El color se aplica automáticamente al dejar de ajustarlo"
+                } else {
+                    "Conecta el cooler para aplicar el color"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

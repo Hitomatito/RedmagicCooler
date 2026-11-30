@@ -12,12 +12,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -75,8 +77,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.hitomatito.redmagicooler.ThermalLogic
 import com.hitomatito.redmagicooler.ThermalMonitor
+import com.hitomatito.redmagicooler.ThermalMonitorManager
+import com.hitomatito.redmagicooler.tempLevelForSignal
 import com.hitomatito.redmagicooler.model.CoolerProfile
 import com.hitomatito.redmagicooler.model.LightEffect
+import com.hitomatito.redmagicooler.utils.maskMacAddress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 
@@ -282,6 +287,7 @@ fun ProfileConfigScreen(
             // Imagen del modelo y estado de conexión
             ProfileHeroCard(
                 profile = profile,
+                isConnecting = isConnecting,
                 onConnect = onConnect,
                 onDisconnect = onDisconnect
             )
@@ -336,6 +342,7 @@ fun ProfileConfigScreen(
 @Composable
 private fun ProfileHeroCard(
     profile: CoolerProfile,
+    isConnecting: Boolean,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit
 ) {
@@ -405,6 +412,7 @@ private fun ProfileHeroCard(
                 ) {
                     Text(
                         text = when {
+                            isConnecting -> "Conectando…"
                             isInAutoMode && connected -> "Modo automático"
                             isInAutoMode -> "Modo automático · reconectando"
                             connected -> "Conectado"
@@ -423,6 +431,16 @@ private fun ProfileHeroCard(
                 }
 
                 when {
+                    isConnecting -> Button(onClick = {}, enabled = false) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Conectando")
+                    }
+
                     isInAutoMode -> Surface(
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.tertiaryContainer
@@ -553,31 +571,21 @@ private fun ThermalCard(
     isAutoMode: Boolean,
     isConnecting: Boolean,
     isMacBound: Boolean,
-    onToggleAutoMode: () -> Unit
+    onToggleAutoMode: () -> Unit,
 ) {
-    val thermalData by thermalDataFlow.collectAsState()
-    val hasTemperature = thermalData.maxTemp > 0f
+    val snapshot by ThermalMonitorManager.uiSnapshot.collectAsState()
+    val controlData by thermalDataFlow.collectAsState()
 
-    val levelLabel = when (thermalData.tempLevel) {
-        ThermalMonitor.TempLevel.SAFE -> "Normal"
-        ThermalMonitor.TempLevel.WARM -> "Templado"
-        ThermalMonitor.TempLevel.HOT -> "Alta"
-        ThermalMonitor.TempLevel.CRITICAL -> "Crítica"
+    // Piel si el dispositivo la expone; si no, batería. Es un sensor real, no
+    // la señal suavizada que usa el controlador para mover el ventilador.
+    val primaryTemp = if (snapshot.skinTempC > 0f) snapshot.skinTempC else snapshot.batteryTempC
+    val primaryLabel = if (snapshot.skinTempC > 0f) {
+        "Temperatura de piel · en directo"
+    } else {
+        "Temperatura de batería · en directo"
     }
-
-    val chipColor = when (thermalData.tempLevel) {
-        ThermalMonitor.TempLevel.SAFE -> MaterialTheme.colorScheme.secondaryContainer
-        ThermalMonitor.TempLevel.WARM -> MaterialTheme.colorScheme.tertiaryContainer
-        ThermalMonitor.TempLevel.HOT -> MaterialTheme.colorScheme.errorContainer
-        ThermalMonitor.TempLevel.CRITICAL -> MaterialTheme.colorScheme.error
-    }
-    val chipContent = when (thermalData.tempLevel) {
-        ThermalMonitor.TempLevel.SAFE -> MaterialTheme.colorScheme.onSecondaryContainer
-        ThermalMonitor.TempLevel.WARM -> MaterialTheme.colorScheme.onTertiaryContainer
-        ThermalMonitor.TempLevel.HOT -> MaterialTheme.colorScheme.onErrorContainer
-        ThermalMonitor.TempLevel.CRITICAL -> MaterialTheme.colorScheme.onError
-    }
-    val tempColor = when (thermalData.tempLevel) {
+    val hasReading = snapshot.sampleAtElapsedMs > 0L && primaryTemp > 0f
+    val primaryColor = when (tempLevelForSignal(primaryTemp)) {
         ThermalMonitor.TempLevel.SAFE -> MaterialTheme.colorScheme.onSurface
         ThermalMonitor.TempLevel.WARM -> MaterialTheme.colorScheme.tertiary
         ThermalMonitor.TempLevel.HOT,
@@ -593,7 +601,7 @@ private fun ThermalCard(
     ) {
         Column(
             modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -607,12 +615,11 @@ private fun ThermalCard(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Monitor térmico",
+                        text = "Sensores del dispositivo",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -642,61 +649,85 @@ private fun ThermalCard(
                 )
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (hasTemperature) {
-                    Text(
-                        text = "${"%.1f".format(thermalData.maxTemp)}°C",
-                        style = MaterialTheme.typography.displaySmall,
-                        color = tempColor
-                    )
-                    Surface(
-                        shape = CircleShape,
-                        color = chipColor
-                    ) {
-                        Text(
-                            text = levelLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = chipContent,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
-                    }
-                } else {
-                    Text(
-                        text = "Sin datos",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
+            Text(
+                text = if (hasReading) "${"%.1f".format(primaryTemp)} °C" else "—",
+                style = MaterialTheme.typography.displaySmall,
+                color = if (hasReading) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = primaryLabel,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "Velocidad sugerida",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = if (hasTemperature) "${thermalData.recommendedSpeed}%" else "—",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
+                SensorChip("Batería", snapshot.batteryTempC, Modifier.weight(1f))
+                SensorChip("CPU", snapshot.cpuTempC, Modifier.weight(1f))
+                SensorChip("GPU", snapshot.gpuTempC, Modifier.weight(1f))
             }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
             if (isAutoMode) {
                 Text(
-                    text = "El servicio ajusta la velocidad automáticamente",
+                    text = "Control del ventilador",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Velocidad sugerida",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "${controlData.recommendedSpeed}%",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Text(
+                    text = "El servicio ajusta la velocidad con una señal suavizada " +
+                        "(${"%.1f".format(controlData.maxTemp)} °C), no con la lectura instantánea.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Text(
+                    text = "Activa Auto para que el servicio ajuste la velocidad. " +
+                        "El ventilador empieza alrededor de ${ThermalLogic.TEMP_SAFE} °C.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+        }
+    }
+}
 
+@Composable
+private fun SensorChip(label: String, valueC: Float, modifier: Modifier = Modifier) {
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = if (valueC > 0f) "${"%.1f".format(valueC)} °C" else "—",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }
@@ -894,6 +925,7 @@ private fun SpeedControlCard(
  */
 @Composable
 private fun ProfileInfoCard(profile: CoolerProfile) {
+    var macVisible by remember { mutableStateOf(false) }
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
@@ -915,7 +947,32 @@ private fun ProfileInfoCard(profile: CoolerProfile) {
 
             InfoRow("Dispositivo", profile.deviceType.deviceName)
             InfoRow("Generación", "Gen ${profile.deviceType.generation}")
-            InfoRow("Dirección MAC", profile.macAddress)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Dirección MAC",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = if (macVisible || profile.macAddress.isBlank()) {
+                        profile.macAddress
+                    } else {
+                        maskMacAddress(profile.macAddress)
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                if (profile.macAddress.isNotBlank()) {
+                    TextButton(onClick = { macVisible = !macVisible }) {
+                        Text(if (macVisible) "Ocultar" else "Mostrar")
+                    }
+                }
+            }
             InfoRow("Última conexión", profile.lastSeenFormatted)
 
             profile.rgbConfig?.let { rgb ->

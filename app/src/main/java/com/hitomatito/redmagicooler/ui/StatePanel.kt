@@ -20,11 +20,19 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 
 /**
  * Aviso de error compartido por las pantallas principales.
@@ -34,7 +42,9 @@ import androidx.compose.ui.unit.dp
 internal fun ErrorBanner(
     message: String,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -63,6 +73,14 @@ internal fun ErrorBanner(
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 modifier = Modifier.weight(1f)
             )
+            if (actionLabel != null && onAction != null) {
+                TextButton(onClick = onAction) {
+                    Text(
+                        text = actionLabel,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                }
+            }
             IconButton(
                 onClick = onDismiss,
                 modifier = Modifier.size(48.dp)
@@ -87,6 +105,15 @@ internal fun LoadingPanel(
     onCancel: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    var elapsedSeconds by remember { mutableIntStateOf(0) }
+    // La búsqueda BLE tiene timeout pero no barra determinada: al menos se ve
+    // que sigue viva y cuánto lleva, en vez de un spinner sin contexto.
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            delay(1_000)
+            elapsedSeconds++
+        }
+    }
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
@@ -107,7 +134,7 @@ internal fun LoadingPanel(
                 color = MaterialTheme.colorScheme.onSecondaryContainer
             )
             Text(
-                text = title,
+                text = if (elapsedSeconds > 0) "$title · $elapsedSeconds s" else title,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSecondaryContainer

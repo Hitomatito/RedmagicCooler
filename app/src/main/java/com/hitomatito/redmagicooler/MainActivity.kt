@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -55,6 +56,7 @@ import com.hitomatito.redmagicooler.model.LightEffect
 import com.hitomatito.redmagicooler.model.RGBConfig
 import com.hitomatito.redmagicooler.ui.AddDeviceScreen
 import com.hitomatito.redmagicooler.ui.BluetoothRequiredScreen
+import com.hitomatito.redmagicooler.ui.ErrorBanner
 import com.hitomatito.redmagicooler.ui.HomeScreen
 import com.hitomatito.redmagicooler.ui.OnboardingScreen
 import com.hitomatito.redmagicooler.ui.ProfileConfigScreen
@@ -82,6 +84,13 @@ class MainActivity : ComponentActivity() {
     private var isConnecting by mutableStateOf(false)
     private var statusMessage by mutableStateOf("Listo")
     private var connectionError by mutableStateOf<String?>(null)
+    // Permisos denegados de forma persistente: el usuario necesita una salida a Ajustes.
+    private var permissionDenied by mutableStateOf(false)
+
+    private data class UndoState(val message: String, val token: Int, val action: () -> Unit)
+    private var undoState by mutableStateOf<UndoState?>(null)
+    private var undoCounter = 0
+
     // -1 = sin lectura real (coincide con CoolerBleManager.fanSpeedPercent)
     private var currentCoolerSpeed by mutableIntStateOf(-1)
     
@@ -204,7 +213,7 @@ class MainActivity : ComponentActivity() {
             } else {
                 Log.e(TAG, "Permisos DENEGADOS: ${result.denied}")
                 statusMessage = "Permisos denegados"
-                Toast.makeText(this, result.message, Toast.LENGTH_LONG).show()
+                permissionDenied = true
             }
         }
     }
@@ -284,6 +293,12 @@ class MainActivity : ComponentActivity() {
         // su onCreate y no se apaga al terminar el modo auto, porque la UI consume su
         // StateFlow para el tile de temperatura. La UI no crea un segundo productor.
 
+        // Monitor térmico: se inicializa aquí para que la tarjeta pueda mostrar
+        // datos en tiempo real aunque el modo auto nunca se haya activado. El
+        // flujo de control es propiedad del proceso; el de UI se arranca y para
+        // en onStart/onStop.
+        ThermalMonitorManager.initialize(this)
+
         // Motor BLE: propietario único de la conexión (compartido con CoolerService)
         CoolerBleManager.init(this)
 
@@ -300,229 +315,267 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             RedmagiCoolerTheme {
-                val navController = rememberNavController()
-                val profiles by profileRepository.profiles.collectAsState()
-                val windowSizeClass = calculateWindowSizeClass(this@MainActivity)
-                val isExpanded = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded
-                val twoPaneProfile = profiles.find { it.id == selectedProfileIdForTwoPane }
-
-                val renderProfile: @Composable (CoolerProfile, Modifier, () -> Unit) -> Unit =
-                    { profile, paneModifier, onBack ->
-                        ProfileConfigScreen(
-                            modifier = paneModifier,
-                            profile = profile,
-                            thermalDataFlow = ThermalMonitorManager.thermalData,
-                            actualSpeed = currentCoolerSpeed,
-                            isConnecting = isConnecting,
-                            onNavigateBack = onBack,
-                            onNavigateToRGB = { rgbSheetProfileId = profile.id },
-                            onSetFanSpeed = { speed ->
-                                setFanSpeed(speed)
-                                profileRepository.updateFanSpeed(profile.id, speed)
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (permissionDenied) {
+                        ErrorBanner(
+                            message = "Permisos denegados. Actívalos en Ajustes para buscar y controlar el cooler.",
+                            onDismiss = { permissionDenied = false },
+                            actionLabel = "Abrir ajustes",
+                            onAction = {
+                                permissionDenied = false
+                                openAppSettings()
                             },
-                            onToggleAutoMode = { toggleAutoMode(profile.id) },
-                            onNoisePreferenceChange = { preference ->
-                                profileRepository.updateNoisePreference(profile.id, preference)
-                            },
-                            onConnect = { connectToProfile(profile) },
-                            onDisconnect = { disconnectFromCooler() },
-                            onDeleteProfile = {
-                                if (currentConnectedProfileId == profile.id) {
-                                    disconnectFromCooler()
-                                }
-                                profileRepository.deleteProfile(profile.id)
-                                selectedProfileIdForTwoPane = null
-                                onBack()
-                            },
-                            onRenameProfile = { newName ->
-                                profileRepository.renameProfile(profile.id, newName)
-                            },
-                            connectionError = connectionError,
-                            onDismissError = { connectionError = null }
+                            modifier = Modifier
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .statusBarsPadding()
                         )
                     }
+                    val profiles by profileRepository.profiles.collectAsState()
+                    Box(modifier = Modifier.weight(1f)) {
+                        val navController = rememberNavController()
+                        val windowSizeClass = calculateWindowSizeClass(this@MainActivity)
+                        val isExpanded = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded
+                        val twoPaneProfile = profiles.find { it.id == selectedProfileIdForTwoPane }
 
-                val renderHome: @Composable ((CoolerProfile) -> Unit, Modifier) -> Unit =
-                    { onProfileClick, homeModifier ->
-                        HomeScreen(
-                            modifier = homeModifier,
-                            profiles = profiles,
-                            connectionError = connectionError,
-                            onDismissError = { connectionError = null },
-                            onProfileClick = onProfileClick,
-                            onAddDevice = {
-                                newlyCreatedProfileId = null
-                                navController.navigate("addDevice")
-                            },
-                            onDuplicateProfile = { profile ->
-                                profileRepository.duplicateProfile(profile.id)
-                            },
-                            onMoveProfile = { profileId, delta ->
-                                profileRepository.moveProfile(profileId, delta)
-                            }
-                        )
-                    }
-
-                // startDestination debe ser constante: si se recalcula al cambiar
-                // Bluetooth, NavHost reconstruye el grafo y pierde la pila de navegación.
-                val currentBackStackEntry by navController.currentBackStackEntryAsState()
-                LaunchedEffect(
-                    showOnboarding,
-                    showBluetoothRequired,
-                    currentBackStackEntry?.destination?.route
-                ) {
-                    val route = currentBackStackEntry?.destination?.route
-                    when {
-                        showOnboarding && route != "onboarding" ->
-                            navController.navigate("onboarding") { launchSingleTop = true }
-
-                        !showOnboarding && route == "onboarding" ->
-                            navController.popBackStack("onboarding", inclusive = true)
-
-                        !showOnboarding && showBluetoothRequired && route != "bluetooth" ->
-                            navController.navigate("bluetooth") { launchSingleTop = true }
-
-                        !showBluetoothRequired && route == "bluetooth" ->
-                            navController.popBackStack("bluetooth", inclusive = true)
-                    }
-                }
-
-                NavHost(
-                    navController = navController,
-                    startDestination = "home"
-                ) {
-                    composable("onboarding") {
-                        OnboardingScreen(
-                            onFinish = {
-                                AppPreferences.setOnboardingDone(this@MainActivity)
-                                showOnboarding = false
-                                requestStartupPermissions()
-                            },
-                            onOpenSettings = { openAppSettings() }
-                        )
-                    }
-
-                    // Pantalla de activar Bluetooth
-                    composable("bluetooth") {
-                        BluetoothRequiredScreen(
-                            onEnableBluetooth = { enableBluetooth() },
-                            onRetryCheck = { checkBluetoothState() }
-                        )
-                    }
-                    
-                    // Pantalla principal - Lista de perfiles
-                    composable("home") {
-                        if (isExpanded) {
-                            Row(modifier = Modifier.fillMaxSize()) {
-                                renderHome(
-                                    { selectedProfileIdForTwoPane = it.id },
-                                    Modifier.weight(0.4f)
+                        val renderProfile: @Composable (CoolerProfile, Modifier, () -> Unit) -> Unit =
+                            { profile, paneModifier, onBack ->
+                                ProfileConfigScreen(
+                                    modifier = paneModifier,
+                                    profile = profile,
+                                    thermalDataFlow = ThermalMonitorManager.thermalData,
+                                    actualSpeed = currentCoolerSpeed,
+                                    isConnecting = isConnecting,
+                                    onNavigateBack = onBack,
+                                    onNavigateToRGB = { rgbSheetProfileId = profile.id },
+                                    onSetFanSpeed = { speed ->
+                                        setFanSpeed(speed)
+                                        profileRepository.updateFanSpeed(profile.id, speed)
+                                    },
+                                    onToggleAutoMode = { toggleAutoMode(profile.id) },
+                                    onNoisePreferenceChange = { preference ->
+                                        profileRepository.updateNoisePreference(profile.id, preference)
+                                    },
+                                    onConnect = { connectToProfile(profile) },
+                                    onDisconnect = { disconnectFromCooler() },
+                                    onDeleteProfile = {
+                                        if (currentConnectedProfileId == profile.id) {
+                                            disconnectFromCooler()
+                                        }
+                                        profileRepository.deleteProfile(profile.id)
+                                        selectedProfileIdForTwoPane = null
+                                        onBack()
+                                    },
+                                    onRenameProfile = { newName ->
+                                        profileRepository.renameProfile(profile.id, newName)
+                                    },
+                                    connectionError = connectionError,
+                                    onDismissError = { connectionError = null }
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .weight(0.6f)
-                                        .fillMaxSize()
-                                ) {
-                                    if (twoPaneProfile != null) {
-                                        renderProfile(
-                                            twoPaneProfile,
-                                            Modifier.fillMaxSize()
-                                        ) { selectedProfileIdForTwoPane = null }
-                                    } else {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .padding(32.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.Center
-                                        ) {
-                                            Text(
-                                                text = "Selecciona un cooler para ver su configuración",
-                                                style = MaterialTheme.typography.titleMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+
+                        val renderHome: @Composable ((CoolerProfile) -> Unit, Modifier) -> Unit =
+                            { onProfileClick, homeModifier ->
+                                HomeScreen(
+                                    modifier = homeModifier,
+                                    profiles = profiles,
+                                    connectionError = connectionError,
+                                    onDismissError = { connectionError = null },
+                                    onProfileClick = onProfileClick,
+                                    onAddDevice = {
+                                        newlyCreatedProfileId = null
+                                        navController.navigate("addDevice")
+                                    },
+                                    onDuplicateProfile = { profile ->
+                                        val copy = profileRepository.duplicateProfile(profile.id)
+                                        if (copy != null) {
+                                            undoCounter++
+                                            undoState = UndoState(
+                                                message = "Configuración duplicada",
+                                                token = undoCounter,
+                                                action = { profileRepository.deleteProfile(copy.id) }
                                             )
+                                        }
+                                    },
+                                    onMoveProfile = { profileId, delta ->
+                                        profileRepository.moveProfile(profileId, delta)
+                                        undoCounter++
+                                        undoState = UndoState(
+                                            message = "Perfil movido",
+                                            token = undoCounter,
+                                            action = { profileRepository.moveProfile(profileId, -delta) }
+                                        )
+                                    },
+                                    undoMessage = undoState?.message,
+                                    undoToken = undoState?.token ?: 0,
+                                    onUndo = {
+                                        undoState?.action?.invoke()
+                                        undoState = null
+                                    },
+                                    onDismissUndo = { undoState = null }
+                                )
+                            }
+
+                        // startDestination debe ser constante: si se recalcula al cambiar
+                        // Bluetooth, NavHost reconstruye el grafo y pierde la pila de navegación.
+                        val currentBackStackEntry by navController.currentBackStackEntryAsState()
+                        LaunchedEffect(
+                            showOnboarding,
+                            showBluetoothRequired,
+                            currentBackStackEntry?.destination?.route
+                        ) {
+                            val route = currentBackStackEntry?.destination?.route
+                            when {
+                                showOnboarding && route != "onboarding" ->
+                                    navController.navigate("onboarding") { launchSingleTop = true }
+
+                                !showOnboarding && route == "onboarding" ->
+                                    navController.popBackStack("onboarding", inclusive = true)
+
+                                !showOnboarding && showBluetoothRequired && route != "bluetooth" ->
+                                    navController.navigate("bluetooth") { launchSingleTop = true }
+
+                                !showBluetoothRequired && route == "bluetooth" ->
+                                    navController.popBackStack("bluetooth", inclusive = true)
+                            }
+                        }
+
+                        NavHost(
+                            navController = navController,
+                            startDestination = "home"
+                        ) {
+                            composable("onboarding") {
+                                OnboardingScreen(
+                                    onFinish = {
+                                        AppPreferences.setOnboardingDone(this@MainActivity)
+                                        showOnboarding = false
+                                        requestStartupPermissions()
+                                    },
+                                    onOpenSettings = { openAppSettings() }
+                                )
+                            }
+
+                            // Pantalla de activar Bluetooth
+                            composable("bluetooth") {
+                                BluetoothRequiredScreen(
+                                    onEnableBluetooth = { enableBluetooth() },
+                                    onRetryCheck = { checkBluetoothState() }
+                                )
+                            }
+                    
+                            // Pantalla principal - Lista de perfiles
+                            composable("home") {
+                                if (isExpanded) {
+                                    Row(modifier = Modifier.fillMaxSize()) {
+                                        renderHome(
+                                            { selectedProfileIdForTwoPane = it.id },
+                                            Modifier.weight(0.4f)
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(0.6f)
+                                                .fillMaxSize()
+                                        ) {
+                                            if (twoPaneProfile != null) {
+                                                renderProfile(
+                                                    twoPaneProfile,
+                                                    Modifier.fillMaxSize()
+                                                ) { selectedProfileIdForTwoPane = null }
+                                            } else {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .padding(32.dp),
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.Center
+                                                ) {
+                                                    Text(
+                                                        text = "Selecciona un cooler para ver su configuración",
+                                                        style = MaterialTheme.typography.titleMedium,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    renderHome(
+                                        { profile ->
+                                            navController.navigate("profile/${profile.id}")
+                                        },
+                                        Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                    
+                            // Pantalla para agregar nuevo dispositivo
+                            composable("addDevice") {
+                                AddDeviceScreen(
+                                    onNavigateBack = {
+                                        // Salir con Back debe cancelar la búsqueda; si no, la
+                                        // conexión tardía podía dejar un id pendiente sin consumir.
+                                        if (isScanning || manualScanInFlight) cancelScan()
+                                        newlyCreatedProfileId = null
+                                        navController.popBackStack()
+                                    },
+                                    onDeviceTypeSelected = { deviceType ->
+                                        // Iniciar búsqueda para este tipo
+                                        Log.d(TAG, "Usuario selecciono dispositivo: ${deviceType.deviceName}")
+                                        connectionError = null
+                                        pendingNewDeviceType = deviceType
+                                        startScanForNewDevice(deviceType)
+                                    },
+                                    isScanning = isScanning,
+                                    isConnecting = isConnecting,
+                                    statusMessage = statusMessage,
+                                    connectionError = connectionError,
+                                    onDismissError = { connectionError = null },
+                                    onCancelScan = { cancelScan() },
+                                    onProfileCreated = { profileId ->
+                                        // Limpiar el estado antes de navegar
+                                        newlyCreatedProfileId = null
+                                        navController.popBackStack()
+                                        navController.navigate("profile/$profileId")
+                                    },
+                                    newlyCreatedProfileId = newlyCreatedProfileId
+                                )
+                            }
+                    
+                            // Pantalla de configuración de perfil
+                            composable(
+                                route = "profile/{profileId}",
+                                arguments = listOf(navArgument("profileId") { type = NavType.StringType })
+                            ) { backStackEntry ->
+                                val profileId = backStackEntry.arguments?.getString("profileId") ?: return@composable
+                        
+                                // Obtener el perfil actualizado desde la lista reactiva
+                                val currentProfile = profiles.find { it.id == profileId }
+                        
+                                if (currentProfile != null) {
+                                    renderProfile(
+                                        currentProfile,
+                                        Modifier.fillMaxSize()
+                                    ) { navController.popBackStack() }
+                                } else {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(16.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        Text(
+                                            text = "Perfil no encontrado",
+                                            style = MaterialTheme.typography.titleMedium
+                                        )
+                                        Spacer(modifier = Modifier.height(12.dp))
+                                        Button(onClick = { navController.popBackStack() }) {
+                                            Text("Volver")
                                         }
                                     }
                                 }
                             }
-                        } else {
-                            renderHome(
-                                { profile ->
-                                    navController.navigate("profile/${profile.id}")
-                                },
-                                Modifier.fillMaxSize()
-                            )
                         }
                     }
-                    
-                    // Pantalla para agregar nuevo dispositivo
-                    composable("addDevice") {
-                        AddDeviceScreen(
-                            onNavigateBack = {
-                                // Salir con Back debe cancelar la búsqueda; si no, la
-                                // conexión tardía podía dejar un id pendiente sin consumir.
-                                if (isScanning || manualScanInFlight) cancelScan()
-                                newlyCreatedProfileId = null
-                                navController.popBackStack()
-                            },
-                            onDeviceTypeSelected = { deviceType ->
-                                // Iniciar búsqueda para este tipo
-                                Log.d(TAG, "Usuario selecciono dispositivo: ${deviceType.deviceName}")
-                                connectionError = null
-                                pendingNewDeviceType = deviceType
-                                startScanForNewDevice(deviceType)
-                            },
-                            isScanning = isScanning,
-                            isConnecting = isConnecting,
-                            statusMessage = statusMessage,
-                            connectionError = connectionError,
-                            onDismissError = { connectionError = null },
-                            onCancelScan = { cancelScan() },
-                            onProfileCreated = { profileId ->
-                                // Limpiar el estado antes de navegar
-                                newlyCreatedProfileId = null
-                                navController.popBackStack()
-                                navController.navigate("profile/$profileId")
-                            },
-                            newlyCreatedProfileId = newlyCreatedProfileId
-                        )
-                    }
-                    
-                    // Pantalla de configuración de perfil
-                    composable(
-                        route = "profile/{profileId}",
-                        arguments = listOf(navArgument("profileId") { type = NavType.StringType })
-                    ) { backStackEntry ->
-                        val profileId = backStackEntry.arguments?.getString("profileId") ?: return@composable
-                        
-                        // Obtener el perfil actualizado desde la lista reactiva
-                        val currentProfile = profiles.find { it.id == profileId }
-                        
-                        if (currentProfile != null) {
-                            renderProfile(
-                                currentProfile,
-                                Modifier.fillMaxSize()
-                            ) { navController.popBackStack() }
-                        } else {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(16.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                Text(
-                                    text = "Perfil no encontrado",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                Spacer(modifier = Modifier.height(12.dp))
-                                Button(onClick = { navController.popBackStack() }) {
-                                    Text("Volver")
-                                }
-                            }
-                        }
-                    }
-                }
 
                 val sheetProfileId = rgbSheetProfileId
                 val sheetProfile = profiles.find { it.id == sheetProfileId }
@@ -559,8 +612,19 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+                }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        ThermalMonitorManager.setUiSampling(true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        ThermalMonitorManager.setUiSampling(false)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -677,7 +741,7 @@ class MainActivity : ComponentActivity() {
             } else {
                 Log.e(TAG, "Permisos BLE criticos denegados: ${result.denied}")
                 statusMessage = "Permisos denegados"
-                Toast.makeText(this, result.message, Toast.LENGTH_LONG).show()
+                permissionDenied = true
             }
         }
     }

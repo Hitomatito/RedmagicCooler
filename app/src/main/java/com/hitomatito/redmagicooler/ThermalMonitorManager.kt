@@ -1,26 +1,36 @@
 package com.hitomatito.redmagicooler
 
-import android.content.Context
 import android.annotation.SuppressLint
+import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
- * Monitor térmico único compartido por la interfaz y CoolerService.
- * Evita que UI y servicio mantengan dos estados y dos ramificaciones de emergencia.
+ * Dos flujos con dueños distintos:
+ * - `thermalData`: señal de control del ventilador. Muestreo adaptativo (5-45 s),
+ *   propiedad del proceso; la consume solo CoolerService.
+ * - `uiSnapshot`: sensores crudos cada segundo, arrancado y parado por
+ *   MainActivity según el ciclo de vida. Nunca se solapan ni comparten flags.
  */
 object ThermalMonitorManager {
     private val _thermalData = MutableStateFlow(ThermalMonitor.ThermalData())
     val thermalData: StateFlow<ThermalMonitor.ThermalData> = _thermalData.asStateFlow()
 
+    private val _uiSnapshot = MutableStateFlow(UiThermalSnapshot())
+    val uiSnapshot: StateFlow<UiThermalSnapshot> = _uiSnapshot.asStateFlow()
+
     private val monitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    // El monitor es propiedad del proceso y siempre usa applicationContext.
     @SuppressLint("StaticFieldLeak")
     private var monitor: ThermalMonitor? = null
+    private var uiSamplingJob: Job? = null
 
     @Volatile
     private var noisePreference = 50
@@ -30,11 +40,9 @@ object ThermalMonitorManager {
         noisePreference = value.coerceIn(0, 100)
     }
 
-    /** Inicializa el monitor una sola vez en el proceso; seguro llamar varias veces. */
+    /** Idempotente: lo llaman MainActivity y CoolerService. */
     fun initialize(context: Context) {
         if (monitor != null) return
-
-        // El proceso propietario del estado térmico usa el contexto de aplicación.
         val appContext = context.applicationContext
         val sharedMonitor = ThermalMonitor(appContext) { noisePreference }
         monitor = sharedMonitor
@@ -43,7 +51,26 @@ object ThermalMonitorManager {
         }
     }
 
-    /** Devuelve la última lectura o una instantánea nueva si el monitor está inicializado. */
+    /** Lee sensores cada segundo solo mientras la app está en pantalla. */
+    fun setUiSampling(active: Boolean) {
+        if (active) {
+            if (uiSamplingJob?.isActive == true) return
+            uiSamplingJob = monitorScope.launch {
+                while (isActive) {
+                    monitor?.let { _uiSnapshot.value = it.readUiSnapshot() }
+                    delay(1_000)
+                }
+            }
+        } else {
+            uiSamplingJob?.cancel()
+            uiSamplingJob = null
+        }
+    }
+
+    /** Lectura puntual para la notificación; Dueño: CoolerService, cada 5 s. */
+    fun currentUiSnapshot(): UiThermalSnapshot? = monitor?.readUiSnapshot()
+
+    /** Última decisión del controlador sin avanzar rampas (la usa la calibración). */
     fun currentFreshData(): ThermalMonitor.ThermalData =
         monitor?.getCurrentThermalData() ?: ThermalMonitor.ThermalData()
 }
