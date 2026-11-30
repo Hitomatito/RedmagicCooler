@@ -513,4 +513,57 @@ class ThermalLogicTest {
         // aunque el eco ya informe la velocidad recomendada.
         assertTrue(shouldWriteToCooler(recommended = 50, current = 0, lastCommanded = -1))
     }
+
+    @Test
+    fun `una lectura solo es valida si es reciente`() {
+        assertTrue(isThermalReadingFresh(maxTemp = 35.7f, sampleAtElapsedMs = 100_000L, nowElapsedMs = 105_000L))
+        assertTrue(isThermalReadingFresh(maxTemp = 35.7f, sampleAtElapsedMs = 100_000L, nowElapsedMs = 145_000L))
+        // Un intervalo SAFE completo (45 s) sigue siendo válido; en el minuto justo
+        // todavía, y un milisegundo después ya no.
+        assertTrue(isThermalReadingFresh(maxTemp = 35.7f, sampleAtElapsedMs = 100_000L, nowElapsedMs = 160_000L))
+        assertFalse(isThermalReadingFresh(maxTemp = 35.7f, sampleAtElapsedMs = 100_000L, nowElapsedMs = 160_001L))
+        // Sin marca de tiempo o sin valor no se muestra como lectura viva.
+        assertFalse(isThermalReadingFresh(maxTemp = 35.7f, sampleAtElapsedMs = 0L, nowElapsedMs = 105_000L))
+        assertFalse(isThermalReadingFresh(maxTemp = 0f, sampleAtElapsedMs = 100_000L, nowElapsedMs = 105_000L))
+        // Relojes que van hacia atrás tampoco se aceptan.
+        assertFalse(isThermalReadingFresh(maxTemp = 35.7f, sampleAtElapsedMs = 100_000L, nowElapsedMs = 90_000L))
+    }
+
+    @Test
+    fun `la curva objetivo es monotona y acotada en todo su dominio`() {
+        assertEquals(0, targetSpeedFor(Float.NEGATIVE_INFINITY))
+        assertEquals(100, targetSpeedFor(Float.POSITIVE_INFINITY))
+
+        var previous = targetSpeedFor(-20f)
+        var t = -20f
+        while (t <= 80f) {
+            val speed = targetSpeedFor(t)
+            assertTrue("velocidad fuera de rango en $t °C: $speed", speed in 0..100)
+            assertTrue("curva no monotona en $t °C: $speed < $previous", speed >= previous)
+            previous = speed
+            t += 0.25f
+        }
+        assertEquals(100, previous)
+    }
+
+    @Test
+    fun `el equivalente del soc es continuo en el umbral acotado y monotono`() {
+        // Las dos ramas coinciden en SOC_EQUIV_MIN_C (continuidad del reescalado).
+        assertEquals(
+            socEquivalentTemp(ThermalLogic.SOC_EQUIV_MIN_C),
+            socEquivalentTemp(ThermalLogic.SOC_EQUIV_MIN_C - 0.01f),
+            0.02f,
+        )
+
+        var previous = 0f
+        var soc = 0f
+        while (soc <= 100f) {
+            val value = socEquivalentTemp(soc)
+            assertTrue("equivalente fuera de rango con soc=$soc: $value", value in 0f..ThermalLogic.SOC_EQUIV_MAX_C)
+            assertTrue("equivalente no monotono con soc=$soc: $value < $previous", value >= previous)
+            previous = value
+            soc += 0.5f
+        }
+        assertEquals(ThermalLogic.SOC_EQUIV_MAX_C, socEquivalentTemp(90f), 0.001f)
+    }
 }

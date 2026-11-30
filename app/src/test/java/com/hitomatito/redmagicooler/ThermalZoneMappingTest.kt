@@ -118,6 +118,32 @@ class ThermalZoneMappingTest {
     }
 
     @Test
+    fun `filtrar por roles de control preserva la agregacion del control`() {
+        val readings = listOf(
+            ThermalZoneReading(0, "cpu-0-0-usr", 45f),
+            ThermalZoneReading(1, "gpuss-0-usr", 48f),
+            ThermalZoneReading(2, "quiet_therm", 33f),
+            ThermalZoneReading(3, "socd", 41f),
+            ThermalZoneReading(4, "battery", 30f),
+            ThermalZoneReading(5, "modem-mmw0-usr", 60f),
+            ThermalZoneReading(6, "vbat", 25f),
+        )
+
+        // Mismo filtro que aplica ThermalMonitor en release.
+        val filtered = readings.filter {
+            resolveZoneRole(it.index, it.type, ThermalZoneProfile()) in CONTROL_ZONE_ROLES
+        }
+
+        val full = aggregateZoneRoles(readings)
+        val fromFiltered = aggregateZoneRoles(filtered)
+
+        assertEquals(full[ThermalZoneRole.CPU], fromFiltered[ThermalZoneRole.CPU])
+        assertEquals(full[ThermalZoneRole.GPU], fromFiltered[ThermalZoneRole.GPU])
+        assertEquals(full[ThermalZoneRole.SKIN], fromFiltered[ThermalZoneRole.SKIN])
+        assertEquals(full[ThermalZoneRole.SOC], fromFiltered[ThermalZoneRole.SOC])
+    }
+
+    @Test
     fun `el inventario de zonas incluye el rol`() {
         val text = zoneInventoryText(
             mapOf(0 to "cpu-0-0-usr", 1 to "battery"),

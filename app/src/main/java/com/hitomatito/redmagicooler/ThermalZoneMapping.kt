@@ -1,14 +1,24 @@
 package com.hitomatito.redmagicooler
 
+import com.hitomatito.redmagicooler.thermalcore.ThermalCoreBridge
+import com.hitomatito.redmagicooler.thermalcore.ZoneProfile as RustZoneProfile
+import com.hitomatito.redmagicooler.thermalcore.ZoneReading as RustZoneReading
+import com.hitomatito.redmagicooler.thermalcore.ZoneRole as RustZoneRole
+import com.hitomatito.redmagicooler.thermalcore.ZoneTemperatures as RustZoneTemperatures
+import com.hitomatito.redmagicooler.thermalcore.aggregateZoneRoles as rustAggregateZoneRoles
+import com.hitomatito.redmagicooler.thermalcore.classifyZoneRole as rustClassifyZoneRole
+import com.hitomatito.redmagicooler.thermalcore.controlZoneRoles as rustControlZoneRoles
+import com.hitomatito.redmagicooler.thermalcore.defaultZoneProfile as rustDefaultZoneProfile
+import com.hitomatito.redmagicooler.thermalcore.hardwarePeakForRoles as rustHardwarePeakForRoles
+import com.hitomatito.redmagicooler.thermalcore.isPlausibleZoneTemp as rustIsPlausibleZoneTemp
+import com.hitomatito.redmagicooler.thermalcore.resolveZoneRole as rustResolveZoneRole
+import com.hitomatito.redmagicooler.thermalcore.zoneInventoryText as rustZoneInventoryText
+
+// Fachada sobre el clasificador de zonas del crate Rust. La API exterior se
+// mantiene (mapas y enums de Kotlin) para no tocar a los consumidores.
+
 internal enum class ThermalZoneRole {
-    CPU,
-    GPU,
-    SKIN,
-    BATTERY,
-    CHARGER,
-    MODEM,
-    SOC,
-    OTHER,
+    CPU, GPU, SKIN, BATTERY, CHARGER, MODEM, SOC, OTHER,
 }
 
 internal data class ThermalZoneReading(
@@ -22,69 +32,20 @@ internal data class ThermalZoneProfile(
     val byType: Map<String, ThermalZoneRole> = emptyMap(),
 )
 
-internal const val MIN_ZONE_TEMP_C = 5f
-internal const val MAX_ZONE_TEMP_C = 115f
+private fun RustZoneRole.toKotlin(): ThermalZoneRole = ThermalZoneRole.valueOf(name)
+private fun ThermalZoneRole.toRust(): RustZoneRole = RustZoneRole.valueOf(name)
 
-internal fun isPlausibleZoneTemp(temp: Float): Boolean =
-    temp.isFinite() && temp in MIN_ZONE_TEMP_C..MAX_ZONE_TEMP_C
+private fun ThermalZoneProfile.toRust(): RustZoneProfile = RustZoneProfile(
+    byIndex = byIndex.mapValues { (_, role) -> role.toRust() },
+    byType = byType.mapValues { (_, role) -> role.toRust() },
+)
 
-/**
- * Clasifica el nombre de una zona térmica. El orden importa: primero se descartan
- * tensión/corriente y después batería, carga y módem para que nunca entren en el
- * pico del SoC aunque su nombre contenga "soc".
- */
-internal fun classifyZoneRole(type: String): ThermalZoneRole {
-    val normalized = type.trim().lowercase()
-    if (normalized.isEmpty()) return ThermalZoneRole.OTHER
+internal fun isPlausibleZoneTemp(temp: Float): Boolean = rustIsPlausibleZoneTemp(temp)
 
-    if (normalized.contains("vbat") || normalized.contains("ibat") ||
-        normalized.contains("bcl")) {
-        return ThermalZoneRole.OTHER
-    }
-    if (normalized.contains("battery") || normalized.contains("batt") ||
-        normalized.contains("bms")) {
-        return ThermalZoneRole.BATTERY
-    }
-    if (normalized.contains("charg") || normalized.contains("chg") ||
-        normalized.contains("usb") || normalized.contains("typec") ||
-        normalized.contains("pd_therm")) {
-        return ThermalZoneRole.CHARGER
-    }
-    if (normalized.contains("modem") || normalized.contains("mdm") ||
-        normalized.contains("pa_therm") || normalized.contains("pa-therm") ||
-        normalized.contains("mmw") || normalized.contains("wifi") ||
-        normalized.contains("conn_therm")) {
-        return ThermalZoneRole.MODEM
-    }
-    if (normalized.contains("skin") || normalized.contains("case") ||
-        normalized.contains("shell") || normalized.contains("back") ||
-        normalized.contains("cover") || normalized.contains("quiet_therm")) {
-        return ThermalZoneRole.SKIN
-    }
-    if (normalized.contains("gpu") || normalized.contains("kgsl") ||
-        normalized.contains("adreno") || normalized.contains("graphics")) {
-        return ThermalZoneRole.GPU
-    }
-    if (normalized.contains("cpu") || normalized.contains("tsens") ||
-        normalized.contains("cpuss") || normalized.contains("cluster") ||
-        normalized.contains("silver") || normalized.contains("gold") ||
-        normalized.contains("prime") || normalized.contains("apc")) {
-        return ThermalZoneRole.CPU
-    }
-    if (normalized.contains("soc")) return ThermalZoneRole.SOC
-    return ThermalZoneRole.OTHER
-}
+internal fun classifyZoneRole(type: String): ThermalZoneRole = rustClassifyZoneRole(type).toKotlin()
 
-internal fun resolveZoneRole(
-    index: Int,
-    type: String,
-    profile: ThermalZoneProfile,
-): ThermalZoneRole {
-    val normalized = type.trim().lowercase()
-    return profile.byIndex[index]
-        ?: profile.byType[normalized]
-        ?: classifyZoneRole(normalized)
-}
+internal fun resolveZoneRole(index: Int, type: String, profile: ThermalZoneProfile): ThermalZoneRole =
+    rustResolveZoneRole(index, type, profile.toRust()).toKotlin()
 
 internal fun resolveZoneRole(
     reading: ThermalZoneReading,
@@ -95,46 +56,51 @@ internal fun aggregateZoneRoles(
     readings: List<ThermalZoneReading>,
     profile: ThermalZoneProfile = ThermalZoneProfile(),
 ): Map<ThermalZoneRole, Float> {
-    val result = mutableMapOf<ThermalZoneRole, Float>()
-    for (reading in readings) {
-        if (!isPlausibleZoneTemp(reading.tempC)) continue
-        val role = resolveZoneRole(reading, profile)
-        val previous = result[role]
-        if (previous == null || reading.tempC > previous) {
-            result[role] = reading.tempC
-        }
+    ThermalCoreBridge.ensureReady()
+    val result: RustZoneTemperatures = rustAggregateZoneRoles(
+        readings.map { RustZoneReading(it.index, it.type, it.tempC) },
+        profile.toRust(),
+    )
+    return buildMap {
+        result.cpu?.let { put(ThermalZoneRole.CPU, it) }
+        result.gpu?.let { put(ThermalZoneRole.GPU, it) }
+        result.skin?.let { put(ThermalZoneRole.SKIN, it) }
+        result.battery?.let { put(ThermalZoneRole.BATTERY, it) }
+        result.charger?.let { put(ThermalZoneRole.CHARGER, it) }
+        result.modem?.let { put(ThermalZoneRole.MODEM, it) }
+        result.soc?.let { put(ThermalZoneRole.SOC, it) }
+        result.other?.let { put(ThermalZoneRole.OTHER, it) }
     }
-    return result
 }
 
-internal fun hardwarePeakForRoles(roles: Map<ThermalZoneRole, Float>): Float = maxOf(
-    roles[ThermalZoneRole.CPU] ?: 0f,
-    roles[ThermalZoneRole.GPU] ?: 0f,
-    roles[ThermalZoneRole.SOC] ?: 0f,
-)
+internal fun hardwarePeakForRoles(roles: Map<ThermalZoneRole, Float>): Float {
+    val asRust = RustZoneTemperatures(
+        cpu = roles[ThermalZoneRole.CPU],
+        gpu = roles[ThermalZoneRole.GPU],
+        skin = roles[ThermalZoneRole.SKIN],
+        battery = roles[ThermalZoneRole.BATTERY],
+        charger = roles[ThermalZoneRole.CHARGER],
+        modem = roles[ThermalZoneRole.MODEM],
+        soc = roles[ThermalZoneRole.SOC],
+        other = roles[ThermalZoneRole.OTHER],
+    )
+    return rustHardwarePeakForRoles(asRust)
+}
+
+internal val CONTROL_ZONE_ROLES: List<ThermalZoneRole> =
+    rustControlZoneRoles().map { it.toKotlin() }
 
 internal fun zoneInventoryText(
     zones: Map<Int, String>,
     profile: ThermalZoneProfile,
-): String = zones.entries
-    .sortedBy { it.key }
-    .joinToString(",") { (index, type) ->
-        "$index:$type:${resolveZoneRole(index, type, profile).name}"
-    }
+): String = rustZoneInventoryText(HashMap(zones), profile.toRust())
 
 internal object ThermalZoneDefaults {
-    // Recolectado sonda a sonda: fija por modelo el resultado verificado en vivo,
-    // aunque hoy coincida con classifyZoneRole. Si el clasificador cambia, estas
-    // filas protegen los modelos ya validados.
-    private val byModel: Map<String, ThermalZoneProfile> = mapOf(
-        "xiaomi|2107113sg|vili" to ThermalZoneProfile(
-            byType = mapOf(
-                "quiet_therm" to ThermalZoneRole.SKIN,
-                "socd" to ThermalZoneRole.SOC,
-            ),
-        ),
-    )
-
-    fun forModel(modelKey: String): ThermalZoneProfile =
-        byModel[modelKey.trim().lowercase()] ?: ThermalZoneProfile()
+    fun forModel(modelKey: String): ThermalZoneProfile {
+        val rust = rustDefaultZoneProfile(modelKey)
+        return ThermalZoneProfile(
+            byIndex = rust.byIndex.mapValues { (_, role) -> role.toKotlin() },
+            byType = rust.byType.mapValues { (_, role) -> role.toKotlin() },
+        )
+    }
 }

@@ -1,0 +1,9 @@
+# Cargo lee la configuración desde el directorio de trabajo hacia arriba: las
+# tareas Gradle ejecutan cargo con workingDir en `rust/`.
+
+[target.'cfg(target_os = "android")']
+rustflags = ["-C", "link-arg=-Wl,--build-id=sha1"]
+
+# Requisito de páginas de 16 KiB en ABIs de 64 bits (API 35+).
+[target.'cfg(all(target_os = "android", any(target_arch = "aarch64", target_arch = "x86_64")))']
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

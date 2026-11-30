@@ -1,0 +1,12 @@
+[package]
+name = "thermal-core"
+version = "0.1.0"
+edition = "2021"
+description = "Núcleo térmico puro del control de ventilador: puerto de ThermalLogic y ThermalZoneMapping"
+
+[lib]
+name = "thermal_core"
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+uniffi = { version = "0.32", features = ["cli"] }
