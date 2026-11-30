@@ -33,7 +33,17 @@ jobs:
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | sort | tail -1)"
           echo "sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0"
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0" "ndk;29.0.14206865"
+
+      - name: Set up Rust targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+      - name: Rust core tests and bindings drift check
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path rust/thermal-core/Cargo.toml
+          CARGO_BUILD_JOBS=1 cargo clippy --locked --manifest-path rust/thermal-core/Cargo.toml --all-targets -- -D warnings
+          cd rust/thermal-core && ./scripts/generate-bindings.sh --check
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew

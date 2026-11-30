@@ -32,3 +32,14 @@
     public static *** d(...);
     public static *** i(...);
 }
+
+# JNA accede por reflexión nativa al campo `peer` de Pointer y a los métodos
+# registrados de la librería; R8 no puede renombrarlos ni quitarlos.
+-keep class com.sun.jna.** { *; }
+-keepclassmembers class com.sun.jna.** {
+    native <methods>;
+}
+-dontwarn com.sun.jna.**
+
+# Las bindings UniFFI generadas registran sus métodos externos por nombre.
+-keep class com.hitomatito.redmagicooler.thermalcore.** { *; }
