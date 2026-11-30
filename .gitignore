@@ -23,3 +23,7 @@ keystore.properties
 
 # Índice local de CodeGraph (generado con `codegraph init`)
 /.codegraph/
+
+# Artefactos del núcleo Rust (host, crate y compilaciones por ABI de Gradle)
+/rust/**/target/
+/rust/target-android/
