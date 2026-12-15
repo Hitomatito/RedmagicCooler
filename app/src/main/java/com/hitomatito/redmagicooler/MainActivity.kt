@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -56,6 +57,10 @@ import com.hitomatito.redmagicooler.model.LightEffect
 import com.hitomatito.redmagicooler.model.RGBConfig
 import com.hitomatito.redmagicooler.ui.AddDeviceScreen
 import com.hitomatito.redmagicooler.ui.BluetoothRequiredScreen
+import com.hitomatito.redmagicooler.ui.ConnectionFeedback
+import com.hitomatito.redmagicooler.ui.ConnectionRecoveryAction
+import com.hitomatito.redmagicooler.ui.connectionFeedbackForBleFailure
+import com.hitomatito.redmagicooler.ui.connectionFeedbackForScanTimeout
 import com.hitomatito.redmagicooler.ui.ErrorBanner
 import com.hitomatito.redmagicooler.ui.HomeScreen
 import com.hitomatito.redmagicooler.ui.OnboardingScreen
@@ -85,7 +90,7 @@ class MainActivity : ComponentActivity() {
     private var isConnected by mutableStateOf(false)
     private var isConnecting by mutableStateOf(false)
     private var statusMessage by mutableStateOf("Listo")
-    private var connectionError by mutableStateOf<String?>(null)
+    private var connectionFeedback by mutableStateOf<ConnectionFeedback?>(null)
     // Permisos denegados de forma persistente: el usuario necesita una salida a Ajustes.
     private var permissionDenied by mutableStateOf(false)
 
@@ -190,8 +195,12 @@ class MainActivity : ComponentActivity() {
     private fun handleMissingBlePermission(reason: String) {
         Log.w(TAG, "Permiso BLE faltante: $reason")
         statusMessage = reason
-        connectionError = "Se perdieron los permisos de Bluetooth.\n" +
-            "Reactivá los permisos para controlar el cooler."
+        connectionFeedback = ConnectionFeedback(
+            title = "Falta un permiso de Bluetooth",
+            message = "Concede el permiso necesario para buscar y controlar el cooler.",
+            actionLabel = "Abrir ajustes",
+            action = ConnectionRecoveryAction.OPEN_SETTINGS,
+        )
 
         // Evitar diálogos duplicados si el usuario sigue interactuando.
         if (!BlePermissionManager.isRequestInFlight) {
@@ -232,6 +241,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun performConnectionRecovery(action: ConnectionRecoveryAction) {
+        when (action) {
+            ConnectionRecoveryAction.ENABLE_BLUETOOTH -> enableBluetooth()
+            ConnectionRecoveryAction.OPEN_SETTINGS -> openAppSettings()
+            ConnectionRecoveryAction.RETRY -> retryPendingConnection()
+        }
+    }
+
+    private fun retryPendingConnection() {
+        connectionFeedback = null
+        val profile = pendingConnectionProfileId?.let(profileRepository::getProfile)
+        when {
+            profile != null -> connectToProfile(profile)
+            pendingNewDeviceType != null -> startScanForNewDevice(pendingNewDeviceType!!)
+            else -> statusMessage = "Selecciona un cooler para volver a intentarlo"
+        }
+    }
+
     /**
      * Manejo unificado de SecurityException: el permiso BLUETOOTH_CONNECT se
      * revocó mientras la app estaba en uso.
@@ -259,7 +286,10 @@ class MainActivity : ComponentActivity() {
         // El tema Splash solo se usa durante el arranque; después pasamos al tema normal.
         setTheme(R.style.Theme_RedmagiCooler)
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
 
         // La navegación automática al perfil recién creado es un evento one-shot;
         // conservarla evita perderla si la Activity se recrea en esos 100 ms.
@@ -320,13 +350,15 @@ class MainActivity : ComponentActivity() {
                 Column(modifier = Modifier.fillMaxSize()) {
                     if (permissionDenied) {
                         ErrorBanner(
-                            message = "Permisos denegados. Actívalos en Ajustes para buscar y controlar el cooler.",
+                            title = "Permisos necesarios",
+                            message = "Actívalos en Ajustes para buscar y controlar el cooler.",
                             onDismiss = { permissionDenied = false },
                             actionLabel = "Abrir ajustes",
                             onAction = {
                                 permissionDenied = false
                                 openAppSettings()
                             },
+                            tone = com.hitomatito.redmagicooler.ui.FeedbackTone.ERROR,
                             modifier = Modifier
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                                 .statusBarsPadding()
@@ -375,8 +407,9 @@ class MainActivity : ComponentActivity() {
                                     onRenameProfile = { newName ->
                                         profileRepository.renameProfile(profile.id, newName)
                                     },
-                                    connectionError = connectionError,
-                                    onDismissError = { connectionError = null }
+                                    connectionFeedback = connectionFeedback,
+                                    onDismissError = { connectionFeedback = null },
+                                    onErrorAction = ::performConnectionRecovery
                                 )
                             }
 
@@ -385,8 +418,9 @@ class MainActivity : ComponentActivity() {
                                 HomeScreen(
                                     modifier = homeModifier,
                                     profiles = profiles,
-                                    connectionError = connectionError,
-                                    onDismissError = { connectionError = null },
+                                    connectionFeedback = connectionFeedback,
+                                    onDismissError = { connectionFeedback = null },
+                                    onErrorAction = ::performConnectionRecovery,
                                     onProfileClick = onProfileClick,
                                     onAddDevice = {
                                         newlyCreatedProfileId = null
@@ -527,15 +561,16 @@ class MainActivity : ComponentActivity() {
                                     onDeviceTypeSelected = { deviceType ->
                                         // Iniciar búsqueda para este tipo
                                         Log.d(TAG, "Usuario selecciono dispositivo: ${deviceType.deviceName}")
-                                        connectionError = null
+                                        connectionFeedback = null
                                         pendingNewDeviceType = deviceType
                                         startScanForNewDevice(deviceType)
                                     },
                                     isScanning = isScanning,
                                     isConnecting = isConnecting,
                                     statusMessage = statusMessage,
-                                    connectionError = connectionError,
-                                    onDismissError = { connectionError = null },
+                                    connectionFeedback = connectionFeedback,
+                                    onDismissError = { connectionFeedback = null },
+                                    onErrorAction = ::performConnectionRecovery,
                                     onCancelScan = { cancelScan() },
                                     onProfileCreated = { profileId ->
                                         // Limpiar el estado antes de navegar
@@ -666,6 +701,7 @@ class MainActivity : ComponentActivity() {
                 when (event) {
                     is CoolerBleManager.BleEvent.Connected -> {
                         Log.d(TAG, "Cooler conectado: ${event.device.deviceType.deviceName}")
+                        connectionFeedback = null
                         pendingDeviceMac = event.device.address
                         pendingDeviceName = event.device.bleName
                         pendingDeviceRssi = event.device.rssi
@@ -691,8 +727,13 @@ class MainActivity : ComponentActivity() {
                         Log.d(TAG, "Temperatura cruda del cooler: ${event.raw}")
                     is CoolerBleManager.BleEvent.ConnectionFailed -> {
                         Log.w(TAG, "Error de conexión: ${event.reason}")
-                        connectionError = event.reason
-                        statusMessage = "Error: ${event.reason}"
+                        val automaticMode = profileRepository.profiles.value.any { it.isAutoMode }
+                        connectionFeedback = connectionFeedbackForBleFailure(event.reason, automaticMode)
+                        statusMessage = if (automaticMode) {
+                            "Reconectando cooler…"
+                        } else {
+                            connectionFeedback?.title ?: "No se pudo conectar"
+                        }
                         manualScanInFlight = false
                         isConnecting = false
                         isScanning = false
@@ -739,7 +780,7 @@ class MainActivity : ComponentActivity() {
         
         pendingConnectionProfileId = profile.id
         pendingNewDeviceType = profile.deviceType
-        connectionError = null
+        connectionFeedback = null
 
         // Escanear antes de conectar, como la app oficial: el dispositivo obtenido
         // por escaneo tiene el tipo de dirección BLE resuelto y el discovery responde.
@@ -760,6 +801,7 @@ class MainActivity : ComponentActivity() {
                 Log.d(TAG, "Todos los permisos BLE criticos disponibles")
                 pendingNewDeviceType = deviceType
                 pendingConnectionProfileId = null // Es un nuevo dispositivo
+                connectionFeedback = null
                 startScanForDevice(deviceType)
             } else {
                 Log.e(TAG, "Permisos BLE criticos denegados: ${result.denied}")
@@ -794,7 +836,11 @@ class MainActivity : ComponentActivity() {
             if (!CoolerBleManager.startScan(lowLatency = true, targetMac = targetMac, targetType = deviceType)) {
                 manualScanInFlight = false
                 isConnecting = false
-                statusMessage = "No se pudo iniciar el escaneo"
+                connectionFeedback = connectionFeedbackForBleFailure(
+                    "No se pudo iniciar el escaneo",
+                    automaticMode = false
+                )
+                statusMessage = connectionFeedback?.title ?: "No se pudo iniciar la búsqueda"
                 return
             }
 
@@ -814,10 +860,8 @@ class MainActivity : ComponentActivity() {
                 if (manualScanInFlight) {
                     runOnUiThread {
                         cancelScan()
-                        statusMessage = "No se encontró el dispositivo"
-                        Toast.makeText(this@MainActivity, 
-                            "No se encontro ${deviceType.deviceName}. Asegurate de que este encendido y cerca.", 
-                            Toast.LENGTH_LONG).show()
+                        connectionFeedback = connectionFeedbackForScanTimeout(deviceType.deviceName)
+                        statusMessage = connectionFeedback?.title ?: "No se encontró el dispositivo"
                     }
                 }
             }
@@ -829,7 +873,8 @@ class MainActivity : ComponentActivity() {
             isScanning = false
         } catch (e: Exception) {
             Log.e(TAG, "Error iniciando escaneo: ${e.message}", e)
-            statusMessage = "Error: ${e.message}"
+            connectionFeedback = connectionFeedbackForBleFailure(e.message.orEmpty(), automaticMode = false)
+            statusMessage = connectionFeedback?.title ?: "No se pudo iniciar la búsqueda"
             manualScanInFlight = false
             isConnecting = false
             isScanning = false

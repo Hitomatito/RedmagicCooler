@@ -8,6 +8,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,10 +44,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.hitomatito.redmagicooler.CoolerDeviceType
 import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
@@ -66,8 +69,9 @@ fun AddDeviceScreen(
     onProfileCreated: (String) -> Unit,
     newlyCreatedProfileId: String?,
     modifier: Modifier = Modifier,
-    connectionError: String? = null,
-    onDismissError: () -> Unit = {}
+    connectionFeedback: ConnectionFeedback? = null,
+    onDismissError: () -> Unit = {},
+    onErrorAction: (ConnectionRecoveryAction) -> Unit = {}
 ) {
     // Detectar cuando se crea un perfil nuevo y navegar automáticamente
     LaunchedEffect(newlyCreatedProfileId) {
@@ -120,15 +124,21 @@ fun AddDeviceScreen(
                 .padding(horizontal = 16.dp)
         ) {
             AnimatedVisibility(
-                visible = connectionError != null,
+                visible = connectionFeedback != null,
                 enter = if (reduceMotion) fadeIn() else slideInVertically { -it } + fadeIn(),
                 exit = if (reduceMotion) fadeOut() else slideOutVertically { -it } + fadeOut()
             ) {
-                ErrorBanner(
-                    message = connectionError ?: "",
-                    onDismiss = onDismissError,
-                    modifier = Modifier.padding(top = 8.dp)
-                )
+                connectionFeedback?.let { feedback ->
+                    ErrorBanner(
+                        title = feedback.title,
+                        message = feedback.message,
+                        tone = feedback.tone,
+                        actionLabel = feedback.actionLabel,
+                        onAction = feedback.action?.let { action -> { onErrorAction(action) } },
+                        onDismiss = onDismissError,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
             }
 
             if (busy) {
@@ -149,8 +159,14 @@ fun AddDeviceScreen(
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = "¿Qué modelo tienes?",
-                            style = MaterialTheme.typography.titleMedium,
+                            text = "MODELOS COMPATIBLES",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary,
+                            letterSpacing = 1.1.sp
+                        )
+                        Text(
+                            text = "Elige tu cooler",
+                            style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
@@ -206,6 +222,8 @@ private fun DeviceTypeCard(
     enabled: Boolean,
     onSelect: () -> Unit
 ) {
+    val accent = Color(deviceType.accentArgb)
+    val imageShape = MaterialTheme.shapes.medium
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -225,15 +243,16 @@ private fun DeviceTypeCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(72.dp)
-                    .clip(MaterialTheme.shapes.large)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                    .size(60.dp)
+                    .clip(imageShape)
+                    .background(accent.copy(alpha = 0.12f))
+                    .border(1.dp, accent.copy(alpha = 0.28f), imageShape),
                 contentAlignment = Alignment.Center
             ) {
                 Image(
@@ -242,7 +261,7 @@ private fun DeviceTypeCard(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(4.dp)
+                        .padding(5.dp)
                 )
             }
 
@@ -271,12 +290,12 @@ private fun DeviceTypeCard(
 
                 Surface(
                     shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest
+                    color = accent.copy(alpha = 0.10f)
                 ) {
                     Text(
                         text = "Generación ${deviceType.generation}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = accent,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
