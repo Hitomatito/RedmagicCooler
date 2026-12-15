@@ -178,6 +178,14 @@ class CoolerService : Service() {
                 when (event) {
                     is CoolerBleManager.BleEvent.Connected -> {
                         logDebug("Cooler conectado: ${event.device.deviceType.deviceName}")
+                        val expectedMac = activeProfile?.macAddress
+                        if (expectedMac.isNullOrBlank() ||
+                            !expectedMac.equals(event.device.address, ignoreCase = true)
+                        ) {
+                            logDebug("Conexión ignorada por no coincidir con el perfil automático")
+                            updateNotification(currentNotificationState("Esperando cooler del perfil"))
+                            return@collect
+                        }
                         // Rearmar el guard de comandos: tras el reconectado el cooler puede
                         // estar en una velocidad fisica distinta de la ultima comandada.
                         lastCommandedSpeed = -1
@@ -216,6 +224,13 @@ class CoolerService : Service() {
                     }
                     is CoolerBleManager.BleEvent.DiscoveryRetry -> {
                         logDebug("Reintentando descubrimiento de servicios (${event.attempt}/${event.max})...")
+                    }
+                    is CoolerBleManager.BleEvent.CharacteristicWriteFailed -> {
+                        if (event.uuid == CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID) {
+                            currentSpeed = currentSpeedFromRead.coerceAtLeast(0)
+                            lastCommandedSpeed = -1
+                            logDebug("Escritura de velocidad fallida (status=${event.status}); se reintentará")
+                        }
                     }
                 }
             }
@@ -740,10 +755,11 @@ class CoolerService : Service() {
                 logDebug("Calibración inicial - Temperatura: ${thermalData.maxTemp}°C, Nivel: ${thermalData.tempLevel}")
                 
                 // Leer velocidad actual del cooler desde el dispositivo
-                if (CoolerBleManager.isHealthy()) {
+                if (isActiveCoolerConnected()) {
                     try {
                         // Intentar leer la velocidad actual del cooler
                         val currentDeviceSpeed = readCurrentFanSpeed()
+                        if (!isActiveCoolerConnected()) return@launch
                         if (currentDeviceSpeed >= 0) {
                             currentSpeed = currentDeviceSpeed
                             logDebug("Calibración inicial - Velocidad actual del cooler: $currentSpeed%")
@@ -834,7 +850,7 @@ class CoolerService : Service() {
             currentTemp = data.maxTemp
             thermalTelemetry.logSample(data, currentSpeed)
 
-            if (CoolerBleManager.isHealthy()) {
+            if (isActiveCoolerConnected()) {
                 val recommendedSpeed = data.recommendedSpeed
                 
                 // ThermalLogic temporiza sus propias rampas (upDelay/downDelay según la
@@ -864,6 +880,13 @@ class CoolerService : Service() {
             }
             }
         }
+    }
+
+    /** Evita enviar órdenes automáticas a otro cooler conectado manualmente. */
+    private fun isActiveCoolerConnected(): Boolean {
+        val expectedMac = activeProfile?.macAddress ?: return false
+        return CoolerBleManager.isHealthy() &&
+            CoolerBleManager.currentConnectedAddress()?.equals(expectedMac, ignoreCase = true) == true
     }
     
     @Suppress("DEPRECATION")
