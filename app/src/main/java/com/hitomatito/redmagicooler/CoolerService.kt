@@ -46,10 +46,10 @@ import kotlin.math.abs
 private data class NotificationState(
     val status: String,
     val speed: Int,
-    val rawTempC: Float,
+    val rawTempC: Float?,
     val rawLabel: String,
     val controlTempC: Float,
-    val level: ThermalMonitor.TempLevel,
+    val level: ThermalMonitor.TempLevel?,
 )
 
 class CoolerService : Service() {
@@ -93,7 +93,7 @@ class CoolerService : Service() {
         get() = CoolerBleManager.state.value == CoolerBleManager.ConnectionState.CONNECTED
     @Volatile private var currentTemp = 0f
     // Lectura cruda para la notificación (la tarjeta usa su propio flujo de UI).
-    @Volatile private var currentRawTemp = 0f
+    @Volatile private var currentRawTemp: Float? = null
     @Volatile private var rawTempLabel = "Piel"
     @Volatile private var notificationStatus = "Modo automático"
     private var notificationSnapshotJob: Job? = null
@@ -109,7 +109,7 @@ class CoolerService : Service() {
     @Volatile private var lastCommandedSpeed = -1
     private var lastNotificationTime = 0L
     private var lastNotifiedSpeed = -1
-    private var lastNotifiedTemp = -1f
+    private var lastNotifiedTemp: Float? = null
     private var lastNotifiedStatus = ""
     private var lastNotifiedLevel: ThermalMonitor.TempLevel? = null
     private var currentSpeedFromRead = -1 // Para almacenar resultado de lecturas BLE
@@ -206,7 +206,11 @@ class CoolerService : Service() {
                         activeProfile?.let { p ->
                             ProfileRepository.getInstance(this@CoolerService).updateConnectionState(p.id, false)
                         }
-                        updateNotification(currentNotificationState("Desconectado"))
+                        updateNotification(
+                            currentNotificationState(
+                                if (event.willReconnect) "Reconectando" else "Desconectado"
+                            )
+                        )
                     }
                     is CoolerBleManager.BleEvent.FanSpeedChanged -> {
                         currentSpeed = event.percent
@@ -220,7 +224,7 @@ class CoolerService : Service() {
                     }
                     is CoolerBleManager.BleEvent.ConnectionFailed -> {
                         Log.e(TAG, "Error de conexión BLE: ${event.reason}")
-                        updateNotification(currentNotificationState("Error: ${event.reason}"))
+                        updateNotification(currentNotificationState("Reconectando"))
                     }
                     is CoolerBleManager.BleEvent.DiscoveryRetry -> {
                         logDebug("Reintentando descubrimiento de servicios (${event.attempt}/${event.max})...")
@@ -564,7 +568,7 @@ class CoolerService : Service() {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Excepción al cambiar a modo manual: ${e.message}", e)
-            updateNotification(currentNotificationState("Error: ${e.message}"))
+            updateNotification(currentNotificationState("No se pudo cambiar a modo manual"))
         }
     }
     
@@ -601,17 +605,26 @@ class CoolerService : Service() {
         )
 
         val isThermal = state.status in THERMAL_STATUSES
-        val profileSuffix = activeProfile?.displayName?.let { " · $it" }.orEmpty()
-        val rawText = "%.1f".format(state.rawTempC)
+        val profileLabel = activeProfile?.displayName?.let { "RedMagic Cooler · $it" } ?: "RedMagic Cooler"
+        val rawText = state.rawTempC?.let { "%.1f".format(it) }
+        val levelLabel = notificationLevelLabel(state.level)
+        val fanLabel = if (state.speed > 0) "Ventilador ${state.speed}%" else "Ventilador en reposo"
         val title = if (isThermal) {
-            val fan = if (state.speed > 0) "Ventilador ${state.speed}%" else "En reposo"
-            "$rawText °C · $fan$profileSuffix"
+            val temperature = rawText?.let { "${state.rawLabel} $it °C" } ?: "Sin lectura térmica"
+            listOfNotNull(temperature, levelLabel, fanLabel).joinToString(" · ")
         } else {
             "Modo automático"
         }
         val contentText = if (isThermal) {
-            "${state.rawLabel} en directo · señal suavizada " +
-                "${"%.1f".format(state.controlTempC)} °C"
+            val control = state.controlTempC.takeIf { it > 0f }
+                ?.let { "Control térmico ${"%.1f".format(it)} °C" }
+            if (rawText != null) {
+                listOfNotNull("${state.rawLabel} en directo", control)
+                    .joinToString(" · ")
+            } else {
+                listOfNotNull("Control ${state.status.lowercase()}", "Sensor directo sin lectura", control)
+                    .joinToString(" · ")
+            }
         } else {
             state.status
         }
@@ -620,14 +633,19 @@ class CoolerService : Service() {
         if (isThermal) {
             collapsed.setTextViewText(
                 R.id.notif_main,
-                "$rawText °C · ${state.speed}% · ${state.rawLabel} directo",
+                if (rawText != null) {
+                    "${state.rawLabel} $rawText °C · ${levelLabel ?: "Nivel —"} · ${state.speed}%"
+                } else {
+                    "Sensor sin lectura · ${state.speed}%"
+                },
             )
-            collapsed.setProgressBar(R.id.notif_progress, 100, state.speed, false)
+            collapsed.setProgressBar(R.id.notif_progress, 100, state.speed.coerceIn(0, 100), false)
             val (avatar, fan) = when (state.level) {
                 ThermalMonitor.TempLevel.SAFE -> R.drawable.notif_avatar_ok to R.drawable.notif_fan_ok
                 ThermalMonitor.TempLevel.WARM -> R.drawable.notif_avatar_warm to R.drawable.notif_fan_warm
                 ThermalMonitor.TempLevel.HOT -> R.drawable.notif_avatar_hot to R.drawable.notif_fan_hot
                 ThermalMonitor.TempLevel.CRITICAL -> R.drawable.notif_avatar_critical to R.drawable.notif_fan_critical
+                null -> R.drawable.notif_avatar_idle to R.drawable.notif_fan_idle
             }
             collapsed.setImageViewResource(R.id.notif_avatar, fan)
             try {
@@ -646,10 +664,22 @@ class CoolerService : Service() {
             }
         }
 
+        val publicVersion = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Control automático activo")
+            .setContentText("RedMagic Cooler · Abre la app para ver el estado")
+            .setSubText("RedMagic Cooler")
+            .setSmallIcon(R.drawable.ic_notification_fan)
+            .setColor(NOTIFICATION_COLOR)
+            .setOngoing(true)
+            .setShowWhen(false)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(contentText)
-            .setSubText("RedMagic Cooler")
+            .setSubText(profileLabel)
             .setSmallIcon(R.drawable.ic_notification_fan)
             .setColor(NOTIFICATION_COLOR)
             .setOngoing(true)
@@ -657,7 +687,8 @@ class CoolerService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
             .setContentIntent(openPendingIntent)
             .addAction(0, "Manual", manualPendingIntent)
             .addAction(0, "Detener", stopPendingIntent)
@@ -669,8 +700,9 @@ class CoolerService : Service() {
 
     private fun updateNotification(state: NotificationState) {
         notificationStatus = state.status
-        // Las transiciones llegan por aquí sin pasar por el throttle; mantener el
-        // bookkeeping evita una segunda actualización idéntica en la próxima muestra.
+        lastNotificationTime = System.currentTimeMillis()
+        lastNotifiedTemp = state.rawTempC
+        lastNotifiedSpeed = state.speed
         lastNotifiedStatus = state.status
         lastNotifiedLevel = state.level
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
@@ -680,18 +712,19 @@ class CoolerService : Service() {
     /** Throttle coordinado con el muestreo de 5 s: nunca más rápido que la lectura. */
     private fun updateNotificationIfNeeded(state: NotificationState, forceUpdate: Boolean = false) {
         val now = System.currentTimeMillis()
-        val changed = abs(state.rawTempC - lastNotifiedTemp) >= 0.5f ||
+        val previousTemp = lastNotifiedTemp
+        val tempChanged = when {
+            state.rawTempC == null -> previousTemp != null
+            previousTemp == null -> true
+            else -> abs(state.rawTempC - previousTemp) >= 0.5f
+        }
+        val changed = tempChanged ||
             state.speed != lastNotifiedSpeed ||
             state.status != lastNotifiedStatus ||
             state.level != lastNotifiedLevel ||
             now - lastNotificationTime >= 10_000L
         if (forceUpdate || changed) {
             updateNotification(state)
-            lastNotificationTime = now
-            lastNotifiedSpeed = state.speed
-            lastNotifiedTemp = state.rawTempC
-            lastNotifiedStatus = state.status
-            lastNotifiedLevel = state.level
         } else {
             notificationStatus = state.status
         }
@@ -812,11 +845,9 @@ class CoolerService : Service() {
         notificationSnapshotJob = serviceScope.launch {
             while (isActive) {
                 ThermalMonitorManager.currentUiSnapshot()?.let { snapshot ->
-                    currentRawTemp = if (snapshot.skinTempC > 0f) {
-                        snapshot.skinTempC
-                    } else {
-                        snapshot.batteryTempC
-                    }
+                    val directTemp = snapshot.skinTempC.takeIf { it > 0f }
+                        ?: snapshot.batteryTempC.takeIf { it > 0f }
+                    currentRawTemp = directTemp.takeIf { snapshot.sampleAtElapsedMs > 0L }
                     rawTempLabel = if (snapshot.skinTempC > 0f) "Piel" else "Batería"
                     updateNotificationIfNeeded(currentNotificationState())
                 }
@@ -835,8 +866,16 @@ class CoolerService : Service() {
         rawTempC = currentRawTemp,
         rawLabel = rawTempLabel,
         controlTempC = controlTempC,
-        level = tempLevelForSignal(currentRawTemp),
+        level = currentRawTemp?.let(::tempLevelForSignal),
     )
+
+    private fun notificationLevelLabel(level: ThermalMonitor.TempLevel?): String? = when (level) {
+        ThermalMonitor.TempLevel.SAFE -> "Normal"
+        ThermalMonitor.TempLevel.WARM -> "Tibio"
+        ThermalMonitor.TempLevel.HOT -> "Caliente"
+        ThermalMonitor.TempLevel.CRITICAL -> "Crítico"
+        null -> null
+    }
 
     private fun startThermalMonitoring() {
         // Solo la controladora automática consume el estado compartido; la UI tiene su propio colector.
@@ -911,8 +950,6 @@ class CoolerService : Service() {
                 else -> "Normal"
             }
             updateNotification(currentNotificationState(tempStatus, currentSpeed, currentTemp))
-            lastNotifiedSpeed = currentSpeed
-            lastNotifiedTemp = currentRawTemp
         }
         return true
     }

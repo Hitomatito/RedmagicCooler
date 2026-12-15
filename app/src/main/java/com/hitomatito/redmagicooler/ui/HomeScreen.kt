@@ -61,6 +61,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.hitomatito.redmagicooler.CoolerDeviceType
 import com.hitomatito.redmagicooler.model.CoolerProfile
 import kotlinx.coroutines.delay
@@ -77,8 +78,9 @@ fun HomeScreen(
     onDuplicateProfile: (CoolerProfile) -> Unit,
     onMoveProfile: (String, Int) -> Unit,
     modifier: Modifier = Modifier,
-    connectionError: String? = null,
+    connectionFeedback: ConnectionFeedback? = null,
     onDismissError: () -> Unit = {},
+    onErrorAction: (ConnectionRecoveryAction) -> Unit = {},
     undoMessage: String? = null,
     undoToken: Int = 0,
     onUndo: () -> Unit = {},
@@ -102,18 +104,16 @@ fun HomeScreen(
                 title = {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "RedMagic Cooler",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold
+                            text = "REDMAGIC COOLER",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp
                         )
                         Text(
-                            text = when {
-                                profiles.isEmpty() -> "Sin dispositivos"
-                                connectedCount > 0 -> "${profiles.size} dispositivo${if (profiles.size != 1) "s" else ""} · $connectedCount conectado${if (connectedCount != 1) "s" else ""}"
-                                else -> "${profiles.size} dispositivo${if (profiles.size != 1) "s" else ""}"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = "CONTROL TÉRMICO · RGB",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            letterSpacing = 0.65.sp
                         )
                     }
                 },
@@ -135,22 +135,81 @@ fun HomeScreen(
             }
         }
     ) { paddingValues ->
-        Box(
+        Column(
             modifier = modifier
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            if (profiles.isEmpty()) {
-                EmptyStateContent(
-                    onAddDevice = onAddDevice,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 96.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
+            AnimatedVisibility(
+                visible = connectionFeedback != null,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                enter = if (reduceMotion) fadeIn() else slideInVertically { -it } + fadeIn(),
+                exit = if (reduceMotion) fadeOut() else slideOutVertically { -it } + fadeOut()
+            ) {
+                connectionFeedback?.let { feedback ->
+                    ErrorBanner(
+                        title = feedback.title,
+                        message = feedback.message,
+                        tone = feedback.tone,
+                        actionLabel = feedback.actionLabel,
+                        onAction = feedback.action?.let { action -> { onErrorAction(action) } },
+                        onDismiss = onDismissError
+                    )
+                }
+            }
+
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (profiles.isEmpty()) {
+                    EmptyStateContent(
+                        onAddDevice = onAddDevice,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 16.dp, top = 18.dp, end = 16.dp, bottom = 96.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                    item(key = "device-list-header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 2.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    text = "MIS DISPOSITIVOS",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    letterSpacing = 1.1.sp
+                                )
+                                Text(
+                                    text = if (connectedCount == 0) {
+                                        "${profiles.size} guardado${if (profiles.size == 1) "" else "s"} · sin conexión"
+                                    } else {
+                                        "$connectedCount conectado${if (connectedCount == 1) "" else "s"}"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                Text(
+                                    text = profiles.size.toString().padStart(2, '0'),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
                     itemsIndexed(
                         items = profiles,
                         key = { _, profile -> profile.id }
@@ -164,32 +223,14 @@ fun HomeScreen(
                             onClick = { onProfileClick(profile) }
                         )
                     }
-                }
+                    }
             }
 
-            AnimatedVisibility(
-                visible = connectionError != null,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(16.dp),
-                enter = if (reduceMotion) fadeIn() else slideInVertically { -it } + fadeIn(),
-                exit = if (reduceMotion) fadeOut() else slideOutVertically { -it } + fadeOut()
-            ) {
-                ErrorBanner(
-                    message = connectionError ?: "",
-                    onDismiss = onDismissError
-                )
-            }
-
-            AnimatedVisibility(
-                visible = undoMessage != null,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(16.dp),
-                enter = if (reduceMotion) fadeIn() else slideInVertically { it } + fadeIn(),
-                exit = if (reduceMotion) fadeOut() else slideOutVertically { it } + fadeOut()
-            ) {
+            if (undoMessage != null) {
                 Card(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(16.dp),
                     shape = MaterialTheme.shapes.large,
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.inverseSurface
@@ -201,7 +242,7 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = undoMessage ?: "",
+                            text = undoMessage,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.inverseOnSurface,
                             modifier = Modifier.weight(1f)
@@ -221,6 +262,7 @@ fun HomeScreen(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -244,10 +286,15 @@ private fun ProfileCard(
     val accent = Color(profile.deviceType.accentArgb)
     val accentContainer = accent.copy(alpha = 0.12f)
     val status = when {
-        connected && profile.isAutoMode -> "Conectado · Auto"
-        connected -> "Conectado"
-        profile.isAutoMode -> "Reconectando"
+        connected && profile.isAutoMode -> "AUTO ACTIVO"
+        connected -> "CONECTADO"
+        profile.isAutoMode -> "REINTENTANDO"
         else -> "Desconectado"
+    }
+    val statusColor = when {
+        connected -> MaterialTheme.colorScheme.tertiary
+        profile.isAutoMode -> MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Card(
@@ -295,7 +342,7 @@ private fun ProfileCard(
                 ) {
                     Text(
                         text = profile.displayName,
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -308,9 +355,9 @@ private fun ProfileCard(
                     Surface(
                         shape = CircleShape,
                         color = if (connected) {
-                            accentContainer
+                                statusColor.copy(alpha = 0.12f)
                         } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
+                                MaterialTheme.colorScheme.surfaceContainerHigh
                         }
                     ) {
                         Row(
@@ -318,11 +365,12 @@ private fun ProfileCard(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            StatusDot(connected = connected, color = accent)
+                            StatusDot(connected = connected || profile.isAutoMode, color = statusColor)
                             Text(
                                 text = status,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (connected) accent else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = statusColor,
+                                letterSpacing = 0.35.sp
                             )
                         }
                     }
