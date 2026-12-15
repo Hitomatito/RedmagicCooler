@@ -37,7 +37,6 @@ class ThermalMonitor(
         val TEMP_HOT = ThermalLogic.TEMP_HOT
         val TEMP_CRITICAL = ThermalLogic.TEMP_CRITICAL
 
-        private const val DOZE_PAUSE_MS = 300_000L
         private const val ERROR_BACKOFF_MS = 30_000L
     }
 
@@ -112,13 +111,6 @@ class ThermalMonitor(
 
             while (isActive) {
                 try {
-                    val isIdle = powerManager?.isDeviceIdleMode == true || powerManager?.isPowerSaveMode == true
-                    if (isIdle) {
-                        Log.d(TAG, "Dispositivo en modo idle (Doze/Standby), pausando monitoreo por 5 minutos")
-                        delay(DOZE_PAUSE_MS)
-                        continue
-                    }
-
                     intervalCounter++
                     val sample = sampleSensors()
                     val decision = evaluate(sample, advance = true)

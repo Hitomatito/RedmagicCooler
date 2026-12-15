@@ -64,6 +64,7 @@ import com.hitomatito.redmagicooler.ui.RGBControlSheet
 import com.hitomatito.redmagicooler.ui.theme.RedmagiCoolerTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -78,6 +79,7 @@ class MainActivity : ComponentActivity() {
     // Esta actividad actúa como cliente: observa estado y emite comandos.
     private var isScanning by mutableStateOf(false)
     @Volatile private var manualScanInFlight = false
+    private var manualScanTimeoutJob: Job? = null
 
     // Estados observables para la UI
     private var isConnected by mutableStateOf(false)
@@ -358,6 +360,11 @@ class MainActivity : ComponentActivity() {
                                     onConnect = { connectToProfile(profile) },
                                     onDisconnect = { disconnectFromCooler() },
                                     onDeleteProfile = {
+                                        if (profile.isAutoMode && isServiceRunning(CoolerService::class.java)) {
+                                            startService(Intent(this@MainActivity, CoolerService::class.java).apply {
+                                                action = CoolerService.ACTION_STOP_AUTO
+                                            })
+                                        }
                                         if (currentConnectedProfileId == profile.id) {
                                             disconnectFromCooler()
                                         }
@@ -585,8 +592,11 @@ class MainActivity : ComponentActivity() {
                         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
                     ) {
                         RGBControlSheet(
-                            isConnected = isConnected && currentConnectedProfileId == sheetProfileId,
-                            isAutoMode = sheetProfile?.isAutoMode ?: false,
+                            isConnected = isConnected &&
+                                (sheetProfile?.macAddress?.let { mac ->
+                                    mac.isNotBlank() && CoolerBleManager.currentConnectedAddress()
+                                        ?.equals(mac, ignoreCase = true) == true
+                                } == true),
                             rgbConfig = sheetProfile?.rgbConfig,
                             onDismiss = { rgbSheetProfileId = null },
                             onSetColorful = {
@@ -689,6 +699,8 @@ class MainActivity : ComponentActivity() {
                     }
                     is CoolerBleManager.BleEvent.DiscoveryRetry ->
                         statusMessage = "Reintentando descubrimiento de servicios (${event.attempt}/${event.max})..."
+                    is CoolerBleManager.BleEvent.CharacteristicWriteFailed ->
+                        Log.w(TAG, "Escritura BLE fallida: ${event.uuid} (status=${event.status})")
                 }
             }
         }
@@ -698,6 +710,17 @@ class MainActivity : ComponentActivity() {
      * Conecta a un perfil existente.
      */
     private fun connectToProfile(profile: CoolerProfile) {
+        val automaticProfile = profileRepository.profiles.value.firstOrNull { it.isAutoMode }
+        if (automaticProfile != null) {
+            val message = if (automaticProfile.id == profile.id) {
+                "El modo automático ya administra este cooler"
+            } else {
+                "Desactiva el modo automático antes de conectar otro cooler"
+            }
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            return
+        }
+
         if (!bluetoothAdapter.isEnabled) {
             statusMessage = "Bluetooth desactivado"
             Toast.makeText(this, "Por favor, activa Bluetooth primero", Toast.LENGTH_SHORT).show()
@@ -783,7 +806,8 @@ class MainActivity : ComponentActivity() {
             Log.d(TAG, "Escaneo iniciado para: ${deviceType.deviceName}")
             
             // Timeout de 20 segundos
-            monitoringScope.launch {
+            manualScanTimeoutJob?.cancel()
+            manualScanTimeoutJob = monitoringScope.launch {
                 delay(20000.milliseconds)
                 if (isFinishing || isDestroyed) return@launch
                 
@@ -816,6 +840,8 @@ class MainActivity : ComponentActivity() {
      * Cancela el escaneo actual
      */
     private fun cancelScan() {
+        manualScanTimeoutJob?.cancel()
+        manualScanTimeoutJob = null
         manualScanInFlight = false
         CoolerBleManager.stopScan()
         isScanning = false
@@ -879,7 +905,14 @@ class MainActivity : ComponentActivity() {
         // Verificar si ya existe un perfil con esta MAC
         val existingProfile = profileRepository.getProfileByMac(mac)
         
-        if (existingProfile != null) {
+        if (pendingConnectionProfileId != null) {
+            // Al conectar una copia, respetar el perfil elegido aunque la MAC
+            // ya esté asociada al perfil de origen.
+            val targetProfileId = pendingConnectionProfileId!!
+            currentConnectedProfileId = targetProfileId
+            profileRepository.updateMacAddress(targetProfileId, mac)
+            profileRepository.updateConnectionState(targetProfileId, true, pendingDeviceRssi)
+        } else if (existingProfile != null) {
             // Actualizar perfil existente
             currentConnectedProfileId = existingProfile.id
             profileRepository.updateConnectionState(existingProfile.id, true, pendingDeviceRssi)
@@ -897,11 +930,6 @@ class MainActivity : ComponentActivity() {
             newlyCreatedProfileId = createdProfile.id  // Para navegación automática
             Log.d(TAG, "Nuevo perfil creado: ${createdProfile.displayName}")
             Toast.makeText(this, "Perfil creado: ${createdProfile.displayName}", Toast.LENGTH_SHORT).show()
-        } else {
-            // Conexión a perfil existente por ID (incluye copias todavía sin vincular)
-            currentConnectedProfileId = pendingConnectionProfileId
-            profileRepository.updateMacAddress(pendingConnectionProfileId!!, mac)
-            profileRepository.updateConnectionState(pendingConnectionProfileId!!, true, pendingDeviceRssi)
         }
         
         // Limpiar estado pendiente

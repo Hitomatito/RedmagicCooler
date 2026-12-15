@@ -147,6 +147,10 @@ fun ProfileConfigScreen(
 
     // Aplicación automática con debounce
     LaunchedEffect(fanSpeed, speedRequest, profile.isConnected, profile.isAutoMode) {
+        if (pendingUserSpeed == null) {
+            isApplying = false
+            return@LaunchedEffect
+        }
         if (profile.isConnected && !profile.isAutoMode) {
             isApplying = true
             try {

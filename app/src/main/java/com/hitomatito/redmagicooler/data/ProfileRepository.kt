@@ -167,7 +167,12 @@ class ProfileRepository(context: Context) {
      */
     fun updateAutoMode(profileId: String, isAutoMode: Boolean) {
         val profile = getProfile(profileId) ?: return
-        updateProfile(profile.copy(isAutoMode = isAutoMode))
+        _profiles.value = if (isAutoMode) {
+            _profiles.value.map { it.copy(isAutoMode = it.id == profileId) }
+        } else {
+            _profiles.value.map { if (it.id == profileId) it.copy(isAutoMode = false) else it }
+        }
+        saveProfiles()
     }
 
     /**

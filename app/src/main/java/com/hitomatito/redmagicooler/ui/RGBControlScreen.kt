@@ -65,7 +65,6 @@ fun RGBControlSheet(
     isConnected: Boolean,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    isAutoMode: Boolean = false,
     rgbConfig: RGBConfig? = null,
     onSetColorful: () -> Unit,
     onSetBreathFullColor: () -> Unit,
@@ -73,18 +72,18 @@ fun RGBControlSheet(
     onSetAlwaysBright: (Int, Int, Int) -> Unit,
     onTurnOffLight: () -> Unit
 ) {
-    // Hay conexión directa o el servicio la mantiene (modo automático)
-    val isEffectivelyConnected = isConnected || isAutoMode
+    // El modo automático puede seguir activo mientras el cooler se reconecta.
+    val isEffectivelyConnected = isConnected
 
     // Solo los efectos de un color guardan un color real; en el resto el perfil guarda 0,0,0
     val initialColor = rgbConfig?.takeIf {
-        (it.effect == LightEffect.BREATH_SINGLE || it.effect == LightEffect.ALWAYS_BRIGHT) &&
-            (it.red + it.green + it.blue > 0)
+        it.effect == LightEffect.BREATH_SINGLE || it.effect == LightEffect.ALWAYS_BRIGHT
     }
 
     var redValue by rememberSaveable { mutableIntStateOf(initialColor?.red ?: 255) }
     var greenValue by rememberSaveable { mutableIntStateOf(initialColor?.green ?: 0) }
     var blueValue by rememberSaveable { mutableIntStateOf(initialColor?.blue ?: 0) }
+    var colorEdited by rememberSaveable { mutableStateOf(false) }
     // "off" es un estado válido y debe sobrevivir a la rotación aunque el perfil
     // no guarde configuración RGB.
     var selectedEffect by rememberSaveable {
@@ -120,7 +119,7 @@ fun RGBControlSheet(
     val latestEffect by rememberUpdatedState(selectedEffect)
     val latestApplyColor by rememberUpdatedState(applyColor)
     LaunchedEffect(redValue, greenValue, blueValue, isEffectivelyConnected) {
-        if (!isEffectivelyConnected ||
+        if (!colorEdited || !isEffectivelyConnected ||
             (latestEffect != "singleBreathing" && latestEffect != "fixed")
         ) return@LaunchedEffect
         delay(250)
@@ -267,13 +266,14 @@ fun RGBControlSheet(
                     green = greenValue,
                     blue = blueValue,
                     enabled = isEffectivelyConnected,
-                    onRedChange = { redValue = it },
-                    onGreenChange = { greenValue = it },
-                    onBlueChange = { blueValue = it },
+                    onRedChange = { redValue = it; colorEdited = true },
+                    onGreenChange = { greenValue = it; colorEdited = true },
+                    onBlueChange = { blueValue = it; colorEdited = true },
                     onPresetSelected = { preset ->
                         redValue = preset.red
                         greenValue = preset.green
                         blueValue = preset.blue
+                        colorEdited = true
                     }
                 )
             }

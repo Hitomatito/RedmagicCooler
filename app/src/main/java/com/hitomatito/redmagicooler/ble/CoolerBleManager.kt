@@ -79,6 +79,7 @@ object CoolerBleManager {
         data class TemperatureRaw(val raw: Int) : BleEvent
         data class ConnectionFailed(val reason: String) : BleEvent
         data class DiscoveryRetry(val attempt: Int, val max: Int) : BleEvent
+        data class CharacteristicWriteFailed(val uuid: UUID, val status: Int) : BleEvent
     }
 
     private val _state = MutableStateFlow(ConnectionState.DISCONNECTED)
@@ -576,6 +577,11 @@ object CoolerBleManager {
 
         if (!ok) {
             Log.w(TAG, "Op GATT descartada o fallida: ${op.label} (avanzando cola)")
+            if (op is WriteCharacteristicOp) {
+                _events.tryEmit(
+                    BleEvent.CharacteristicWriteFailed(op.characteristic.uuid, BluetoothGatt.GATT_FAILURE)
+                )
+            }
             completeOp { it === op }
         } else {
             // Respaldo: si el callback no llega, avanzar igualmente
@@ -584,7 +590,24 @@ object CoolerBleManager {
                 delay(OP_TIMEOUT_MS)
                 if (opInProgress) {
                     Log.w(TAG, "Timeout de op GATT (${op.label}); forzando avance")
-                    completeOp { it === op }
+                    if (op is WriteCharacteristicOp) {
+                        _events.tryEmit(
+                            BleEvent.CharacteristicWriteFailed(op.characteristic.uuid, BluetoothGatt.GATT_FAILURE)
+                        )
+                        val timedOutCurrentOp = synchronized(opQueueLock) {
+                            opInProgress && opQueue.firstOrNull() === op
+                        }
+                        if (timedOutCurrentOp && bluetoothGatt === gatt) {
+                            // Un callback tardío de esta instancia no se puede distinguir
+                            // de otra escritura sobre la misma característica. Reciclar el
+                            // GATT evita que complete por error la siguiente operación.
+                            closeGattInternal()
+                            _state.value = ConnectionState.DISCONNECTED
+                            scheduleReconnect()
+                        }
+                    } else {
+                        completeOp { it === op }
+                    }
                 }
             }
         }
@@ -734,8 +757,13 @@ object CoolerBleManager {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            if (gatt !== bluetoothGatt) {
+                Log.d(TAG, "Callback de escritura de un GATT cerrado; ignorado")
+                return
+            }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.w(TAG, "writeCharacteristic status=$status")
+                _events.tryEmit(BleEvent.CharacteristicWriteFailed(characteristic.uuid, status))
             } else {
                 @Suppress("DEPRECATION")
                 val data = characteristic.value
@@ -947,6 +975,8 @@ object CoolerBleManager {
             val type = CoolerDeviceType.fromScanRecord(result.scanRecord)
                 ?: scanTargetType?.takeIf { it.matchesBleName(deviceName) }
                 ?: return
+
+            if (scanTargetType != null && type != scanTargetType) return
 
             // Conectar al primer cooler encontrado (comportamiento de la app original:
             // si la UI no pidió MAC concreta, acepta cualquier cooler válido)
