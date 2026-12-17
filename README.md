@@ -48,6 +48,7 @@
 - **RGB lighting** — rainbow, breathing, solid color, and off, with a color picker.
 - **Multiple cooler profiles** — save, rename, and switch between coolers.
 - **Automatic reconnect** — retries with backoff after a dropped BLE connection.
+- **Connection issue reports** — save a BLE diagnostic report with cooler and phone details, then open a prefilled GitHub issue.
 - **Material You** — dynamic color on Android 12+, edge-to-edge Compose UI.
 - **Local-first** — no internet permission, no accounts, no telemetry.
 
@@ -66,7 +67,7 @@
 | 6 | Heat Sink 6 Pro+ | Supported by UUID |
 
 > [!IMPORTANT]
-> Only the **Heat Sink 5 Pro** has been tested on real hardware. If your model behaves differently, open an issue with a Logcat capture.
+> Only the **Heat Sink 5 Pro** has been tested on real hardware. If your model behaves differently, use **Reportar** in the app and attach the generated diagnostic file to the GitHub issue.
 
 <details>
 <summary><strong>Usage</strong></summary>
@@ -76,6 +77,7 @@
 3. Tap the add button, choose your cooler model, and scan.
 4. Use the fan slider or the 0/50/100 presets, enable automatic mode for thermal control, or open the RGB screen.
 5. While automatic mode is active, a foreground service keeps monitoring in the background with notification controls.
+6. If scanning, connection or service discovery fails, tap **Reportar** to save a diagnostic file and open a prefilled GitHub issue. Add the file as an attachment before submitting.
 
 </details>
 
@@ -99,7 +101,7 @@ Each profile offers a **noise preference** in automatic mode — *Rendimiento* (
 | `POST_NOTIFICATIONS` (Android 13+) | Show the foreground-service notification and its controls. |
 | `SCHEDULE_EXACT_ALARM` (Android 12+) | Reserved for future scheduled automation; not required for manual or automatic mode. |
 
-The app declares no `INTERNET` permission. Cooler data and profiles stay on the device.
+The app declares no `INTERNET` permission. Cooler data, profiles and BLE diagnostics stay on the device until you choose to save and attach a report; GitHub opens in an external app or browser.
 
 </details>
 
@@ -120,7 +122,7 @@ The BLE protocol was reverse-engineered from Logcat captures of the official Nub
 Fan speed is sent as a raw value between `40` and `80`, mapped from the UI's 0–100% range. The full list of model-specific manufacturer subtypes lives in [`CoolerDeviceType.kt`](app/src/main/java/com/hitomatito/redmagicooler/CoolerDeviceType.kt).
 
 > [!WARNING]
-> Firmware updates can change UUIDs or packet formats. If a cooler stops responding after an update, capture a Logcat and open an issue with the model and phone details.
+> Firmware updates can change UUIDs or packet formats. If a cooler stops responding after an update, use the in-app report and include the cooler model and phone details. The generated file contains app-level BLE events, not Android system Logcat.
 
 </details>
 

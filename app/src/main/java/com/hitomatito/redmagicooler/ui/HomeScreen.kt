@@ -81,6 +81,7 @@ fun HomeScreen(
     connectionFeedback: ConnectionFeedback? = null,
     onDismissError: () -> Unit = {},
     onErrorAction: (ConnectionRecoveryAction) -> Unit = {},
+    onReportIssue: () -> Unit = {},
     undoMessage: String? = null,
     undoToken: Int = 0,
     onUndo: () -> Unit = {},
@@ -120,7 +121,12 @@ fun HomeScreen(
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                     titleContentColor = MaterialTheme.colorScheme.onSurface
-                )
+                ),
+                actions = {
+                    TextButton(onClick = onReportIssue) {
+                        Text("Reportar")
+                    }
+                }
             )
         },
         floatingActionButton = {
@@ -155,6 +161,7 @@ fun HomeScreen(
                         tone = feedback.tone,
                         actionLabel = feedback.actionLabel,
                         onAction = feedback.action?.let { action -> { onErrorAction(action) } },
+                        onReportIssue = onReportIssue,
                         onDismiss = onDismissError
                     )
                 }

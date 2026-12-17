@@ -39,6 +39,7 @@ Package root `com.hitomatito.redmagicooler`. `:app` is the only module.
 | Area | Files |
 | --- | --- |
 | BLE engine, single GATT owner | `ble/CoolerBleManager.kt` |
+| BLE diagnostics and issue reports | `ble/BleDiagnosticLog.kt` (bounded in-memory history plus the latest failure snapshot in app-private storage), `data/BleIssueReport.kt` (device/app context and GitHub issue draft), `ui/ReportIssueDialog.kt` (user confirms model and description) |
 | Centralized runtime permissions | `BlePermissionManager.kt` |
 | Compose UI + navigation | `MainActivity.kt`, `ui/` |
 | Auto-mode foreground service (client of BLE engine) | `CoolerService.kt` (FGS via `ServiceCompat.startForeground` with `FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE`; deferred manual→auto stops pass the intent's `startId` to `stopSelf(startId)` — do not add a mutable `currentStartId` field. Auto-mode pacing lives exclusively in `ThermalLogic` — no wall-clock adjust guard in the service; writes fire only when `recommendedSpeed` differs from both the echo-reported `currentSpeed` and `lastCommandedSpeed`, because the `FanSpeedChanged` echo overwrites `currentSpeed` with spin-up RPM; `lastCommandedSpeed` resets to -1 on Connected/Disconnected so a cooler power-cycle during a reconnect always gets re-commanded. `currentSpeed`/`lastCommandedSpeed`/`currentTemp` are `@Volatile` — the BLE event collector and the thermal collector run on different `Dispatchers.Default` threads) |
@@ -53,6 +54,8 @@ Package root `com.hitomatito.redmagicooler`. `:app` is the only module.
 | Device DTO/list | `CoolerDevice.kt` |
 
 **`CoolerBleManager` is the single BLE GATT owner.** `MainActivity` and `CoolerService` are clients: they observe `CoolerBleManager.state`/`events` and issue commands through its public API (`startScan`, `connect`/`connectByMac`, `setFanSpeed`, `setRGBLight`, `setAutoMode`, `readFanSpeed`, `applyPendingRGB`, `requestReconnect` — `enqueueOp` itself is private). Do not create a second `BluetoothGatt` in Activity/Service; extend the manager’s op queue instead.
+
+BLE diagnostics record scan, connection, service discovery, GATT operation and reconnect events. Only relevant RedMagic/Nubia advertisements are summarized; reports omit Bluetooth addresses, raw advertisement payloads and thermal readings. Event history is bounded, and the latest failure snapshot stays in app-private storage until replaced. The user reviews the cooler model and description, chooses where to save a text report, then opens a prefilled GitHub issue in an external app or browser. The app itself does not upload reports or request `INTERNET`.
 
 Automatic mode state is coordinated through `CoolerService` intents (`ACTION_START_AUTO`, `ACTION_STOP_AUTO`, `ACTION_SWITCH_TO_MANUAL`, `ACTION_SET_DEVICE_TYPE`, `ACTION_USE_CONNECTED_DEVICE`) and the selected profile in `ProfileRepository`. There is no static service handle (`getInstance()`/`instance` were removed as dead code): MainActivity drives RGB straight through `CoolerBleManager` even in auto mode. No separate persisted active-profile id is kept (the legacy `active_profile` key is actively removed on startup). Manual-mode UI stays available while disconnected, but is disabled when the profile’s auto mode is on.
 

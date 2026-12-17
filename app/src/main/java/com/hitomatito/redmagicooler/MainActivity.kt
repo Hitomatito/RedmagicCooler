@@ -1,6 +1,7 @@
 package com.hitomatito.redmagicooler
 
 import android.app.ActivityManager
+import android.content.ActivityNotFoundException
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Intent
@@ -50,7 +51,9 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.hitomatito.redmagicooler.ble.CoolerBleManager
+import com.hitomatito.redmagicooler.ble.BleDiagnosticLog
 import com.hitomatito.redmagicooler.data.AppPreferences
+import com.hitomatito.redmagicooler.data.BleIssueReport
 import com.hitomatito.redmagicooler.data.ProfileRepository
 import com.hitomatito.redmagicooler.model.CoolerProfile
 import com.hitomatito.redmagicooler.model.LightEffect
@@ -65,6 +68,7 @@ import com.hitomatito.redmagicooler.ui.ErrorBanner
 import com.hitomatito.redmagicooler.ui.HomeScreen
 import com.hitomatito.redmagicooler.ui.OnboardingScreen
 import com.hitomatito.redmagicooler.ui.ProfileConfigScreen
+import com.hitomatito.redmagicooler.ui.ReportIssueDialog
 import com.hitomatito.redmagicooler.ui.RGBControlSheet
 import com.hitomatito.redmagicooler.ui.theme.RedmagiCoolerTheme
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +78,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.time.Duration.Companion.milliseconds
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3WindowSizeClassApi::class)
@@ -93,6 +98,12 @@ class MainActivity : ComponentActivity() {
     private var connectionFeedback by mutableStateOf<ConnectionFeedback?>(null)
     // Permisos denegados de forma persistente: el usuario necesita una salida a Ajustes.
     private var permissionDenied by mutableStateOf(false)
+    private var isIssueReportDialogVisible by mutableStateOf(false)
+    private var isPreparingIssueReport by mutableStateOf(false)
+    private var issueSuggestedModel by mutableStateOf("")
+    private var issueDetectedModel by mutableStateOf("")
+    private var issueSelectedModel by mutableStateOf("")
+    private var issuePhoneLabel by mutableStateOf("")
 
     private data class UndoState(val message: String, val token: Int, val action: () -> Unit)
     private var undoState by mutableStateOf<UndoState?>(null)
@@ -122,6 +133,51 @@ class MainActivity : ComponentActivity() {
     
     // Ámbito de corrutinas de la UI, cancelado al destruir la Activity
     private val monitoringScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private var pendingIssueReport: BleIssueReport.Draft? = null
+    private val createIssueReportFileLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        val draft = pendingIssueReport
+        pendingIssueReport = null
+        if (draft == null) return@registerForActivityResult
+        if (uri == null) {
+            Toast.makeText(this, "Guardado cancelado. GitHub no se abrió.", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+
+        monitoringScope.launch(Dispatchers.IO) {
+            val writeResult = runCatching {
+                contentResolver.openOutputStream(uri, "w")?.use { output ->
+                    output.write(draft.contents.toByteArray(Charsets.UTF_8))
+                } ?: error("No se pudo abrir el archivo elegido")
+            }
+            withContext(Dispatchers.Main) {
+                if (writeResult.isFailure) {
+                    Log.e(TAG, "No se pudo guardar el informe", writeResult.exceptionOrNull())
+                    Toast.makeText(
+                        this@MainActivity,
+                        "No se pudo guardar el informe de diagnóstico",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@withContext
+                }
+
+                isIssueReportDialogVisible = false
+                Toast.makeText(
+                    this@MainActivity,
+                    "Informe guardado. Adjunta el archivo en GitHub.",
+                    Toast.LENGTH_LONG
+                ).show()
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(draft.issueUrl)))
+                } catch (e: ActivityNotFoundException) {
+                    Log.e(TAG, "No hay navegador disponible para abrir GitHub", e)
+                    Toast.makeText(this@MainActivity, "No se pudo abrir GitHub", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
     
     // Control de Bluetooth y onboarding
     private var showBluetoothRequired by mutableStateOf(false)
@@ -129,6 +185,64 @@ class MainActivity : ComponentActivity() {
     
     // Repositorio de perfiles
     private lateinit var profileRepository: ProfileRepository
+
+    private fun openIssueReportDialog() {
+        val profile = pendingConnectionProfileId?.let(profileRepository::getProfile)
+            ?: currentConnectedProfileId?.let(profileRepository::getProfile)
+            ?: profileRepository.profiles.value.firstOrNull { it.isConnected || it.isAutoMode }
+        val selectedType = pendingNewDeviceType ?: profile?.deviceType
+            ?: CoolerBleManager.connectedDevice?.deviceType
+        issueSuggestedModel = BleIssueReport.suggestedModel(selectedType)
+        issueDetectedModel = BleIssueReport.detectedModel().label
+        issueSelectedModel = selectedType?.deviceName ?: "Sin modelo seleccionado"
+        issuePhoneLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        isIssueReportDialogVisible = true
+    }
+
+    private fun createIssueReport(model: String, description: String) {
+        if (isPreparingIssueReport) return
+        val profile = pendingConnectionProfileId?.let(profileRepository::getProfile)
+            ?: currentConnectedProfileId?.let(profileRepository::getProfile)
+            ?: profileRepository.profiles.value.firstOrNull { it.isConnected || it.isAutoMode }
+        val selectedType = pendingNewDeviceType ?: profile?.deviceType
+            ?: CoolerBleManager.connectedDevice?.deviceType
+        isPreparingIssueReport = true
+        monitoringScope.launch(Dispatchers.IO) {
+            val draftResult = runCatching {
+                BleIssueReport.build(
+                    context = applicationContext,
+                    reportedModel = model,
+                    description = description,
+                    selectedType = selectedType,
+                    isAutomaticMode = profile?.isAutoMode == true
+                )
+            }
+            withContext(Dispatchers.Main) {
+                isPreparingIssueReport = false
+                val draft = draftResult.getOrElse { error ->
+                    Log.e(TAG, "No se pudo preparar el informe BLE", error)
+                    Toast.makeText(
+                        this@MainActivity,
+                        "No se pudo preparar el informe de diagnóstico",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@withContext
+                }
+                pendingIssueReport = draft
+                try {
+                    createIssueReportFileLauncher.launch(draft.fileName)
+                } catch (e: ActivityNotFoundException) {
+                    pendingIssueReport = null
+                    Log.e(TAG, "No se encontró un selector para guardar el informe", e)
+                    Toast.makeText(
+                        this@MainActivity,
+                        "No se encontró una aplicación para guardar el informe",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
     
     companion object {
         private const val TAG = "RedmagicCooler"
@@ -194,6 +308,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun handleMissingBlePermission(reason: String) {
         Log.w(TAG, "Permiso BLE faltante: $reason")
+        BleDiagnosticLog.recordFailure("Permisos Bluetooth", reason)
         statusMessage = reason
         connectionFeedback = ConnectionFeedback(
             title = "Falta un permiso de Bluetooth",
@@ -223,6 +338,10 @@ class MainActivity : ComponentActivity() {
                 statusMessage = "Listo para buscar dispositivos"
             } else {
                 Log.e(TAG, "Permisos DENEGADOS: ${result.denied}")
+                BleDiagnosticLog.recordFailure(
+                    "Permisos Bluetooth",
+                    "El usuario no concedió todos los permisos requeridos"
+                )
                 statusMessage = "Permisos denegados"
                 permissionDenied = true
             }
@@ -265,6 +384,10 @@ class MainActivity : ComponentActivity() {
      */
     private fun handleSecurityException(e: SecurityException, operation: String) {
         Log.e(TAG, "SecurityException en $operation: ${e.message}")
+        BleDiagnosticLog.recordFailure(
+            "Permisos Bluetooth",
+            "Android denegó $operation (${e.javaClass.simpleName})"
+        )
         handleMissingBlePermission("Permiso de Bluetooth revocado")
     }
 
@@ -286,6 +409,7 @@ class MainActivity : ComponentActivity() {
         // El tema Splash solo se usa durante el arranque; después pasamos al tema normal.
         setTheme(R.style.Theme_RedmagiCooler)
         super.onCreate(savedInstanceState)
+        BleDiagnosticLog.init(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -314,6 +438,9 @@ class MainActivity : ComponentActivity() {
         
         bluetoothAdapter = bluetoothManager.adapter
         showBluetoothRequired = !bluetoothAdapter.isEnabled
+        if (showBluetoothRequired) {
+            BleDiagnosticLog.recordFailure("Bluetooth", "Bluetooth está desactivado al iniciar la app")
+        }
         
         // El onboarding explica los permisos antes de que aparezca el diálogo del sistema.
         showOnboarding = !AppPreferences.isOnboardingDone(this)
@@ -358,6 +485,7 @@ class MainActivity : ComponentActivity() {
                                 permissionDenied = false
                                 openAppSettings()
                             },
+                            onReportIssue = ::openIssueReportDialog,
                             tone = com.hitomatito.redmagicooler.ui.FeedbackTone.ERROR,
                             modifier = Modifier
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -409,7 +537,8 @@ class MainActivity : ComponentActivity() {
                                     },
                                     connectionFeedback = connectionFeedback,
                                     onDismissError = { connectionFeedback = null },
-                                    onErrorAction = ::performConnectionRecovery
+                                    onErrorAction = ::performConnectionRecovery,
+                                    onReportIssue = ::openIssueReportDialog
                                 )
                             }
 
@@ -421,6 +550,7 @@ class MainActivity : ComponentActivity() {
                                     connectionFeedback = connectionFeedback,
                                     onDismissError = { connectionFeedback = null },
                                     onErrorAction = ::performConnectionRecovery,
+                                    onReportIssue = ::openIssueReportDialog,
                                     onProfileClick = onProfileClick,
                                     onAddDevice = {
                                         newlyCreatedProfileId = null
@@ -499,7 +629,8 @@ class MainActivity : ComponentActivity() {
                             composable("bluetooth") {
                                 BluetoothRequiredScreen(
                                     onEnableBluetooth = { enableBluetooth() },
-                                    onRetryCheck = { checkBluetoothState() }
+                                    onRetryCheck = { checkBluetoothState() },
+                                    onReportIssue = ::openIssueReportDialog
                                 )
                             }
                     
@@ -571,6 +702,7 @@ class MainActivity : ComponentActivity() {
                                     connectionFeedback = connectionFeedback,
                                     onDismissError = { connectionFeedback = null },
                                     onErrorAction = ::performConnectionRecovery,
+                                    onReportIssue = ::openIssueReportDialog,
                                     onCancelScan = { cancelScan() },
                                     onProfileCreated = { profileId ->
                                         // Limpiar el estado antes de navegar
@@ -617,6 +749,20 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                    }
+
+                    if (isIssueReportDialogVisible) {
+                        ReportIssueDialog(
+                            suggestedModel = issueSuggestedModel,
+                            detectedModel = issueDetectedModel,
+                            selectedModel = issueSelectedModel,
+                            phoneLabel = issuePhoneLabel,
+                            isPreparing = isPreparingIssueReport,
+                            onDismiss = {
+                                if (!isPreparingIssueReport) isIssueReportDialogVisible = false
+                            },
+                            onCreateReport = ::createIssueReport
+                        )
                     }
 
                 val sheetProfileId = rgbSheetProfileId
@@ -826,6 +972,7 @@ class MainActivity : ComponentActivity() {
         
         try {
             if (!BlePermissionManager.hasBluetoothScanPermission(this)) {
+                BleDiagnosticLog.recordFailure("Escaneo BLE", "Falta el permiso de escaneo Bluetooth")
                 handleMissingBlePermission("Permiso de escaneo Bluetooth requerido")
                 return
             }
@@ -834,6 +981,10 @@ class MainActivity : ComponentActivity() {
             // Si ya hay un escaneo (p. ej. reconexión en segundo plano), no armamos
             // el timeout manual para no cancelar ese escaneo ajeno.
             if (!CoolerBleManager.startScan(lowLatency = true, targetMac = targetMac, targetType = deviceType)) {
+                BleDiagnosticLog.recordFailure(
+                    "Escaneo BLE",
+                    "No se pudo iniciar el escaneo interactivo para ${deviceType.deviceName}"
+                )
                 manualScanInFlight = false
                 isConnecting = false
                 connectionFeedback = connectionFeedbackForBleFailure(
@@ -859,6 +1010,10 @@ class MainActivity : ComponentActivity() {
                 
                 if (manualScanInFlight) {
                     runOnUiThread {
+                        BleDiagnosticLog.recordFailure(
+                            "Escaneo agotado",
+                            "La búsqueda manual de ${deviceType.deviceName} terminó sin encontrar un cooler compatible"
+                        )
                         cancelScan()
                         connectionFeedback = connectionFeedbackForScanTimeout(deviceType.deviceName)
                         statusMessage = connectionFeedback?.title ?: "No se encontró el dispositivo"
@@ -873,6 +1028,10 @@ class MainActivity : ComponentActivity() {
             isScanning = false
         } catch (e: Exception) {
             Log.e(TAG, "Error iniciando escaneo: ${e.message}", e)
+            BleDiagnosticLog.recordFailure(
+                "Escaneo BLE",
+                "La búsqueda no pudo comenzar (${e.javaClass.simpleName})"
+            )
             connectionFeedback = connectionFeedbackForBleFailure(e.message.orEmpty(), automaticMode = false)
             statusMessage = connectionFeedback?.title ?: "No se pudo iniciar la búsqueda"
             manualScanInFlight = false

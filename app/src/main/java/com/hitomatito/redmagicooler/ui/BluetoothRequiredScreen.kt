@@ -38,7 +38,8 @@ import androidx.compose.ui.unit.dp
 @Composable
 fun BluetoothRequiredScreen(
     onEnableBluetooth: () -> Unit,
-    onRetryCheck: () -> Unit
+    onRetryCheck: () -> Unit,
+    onReportIssue: () -> Unit = {}
 ) {
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -79,7 +80,7 @@ fun BluetoothRequiredScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "RedMagic Cooler lo necesita para detectar y controlar tu cooler. No se envía nada a internet.",
+                text = "RedMagic Cooler lo necesita para detectar y controlar tu cooler. La app no envía datos por su cuenta.",
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -102,6 +103,10 @@ fun BluetoothRequiredScreen(
 
             TextButton(onClick = onRetryCheck) {
                 Text("Ya lo activé, comprobar de nuevo")
+            }
+
+            TextButton(onClick = onReportIssue) {
+                Text("Reportar un problema")
             }
 
             Spacer(modifier = Modifier.height(16.dp))

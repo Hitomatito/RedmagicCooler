@@ -46,6 +46,7 @@ internal fun ErrorBanner(
     modifier: Modifier = Modifier,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    onReportIssue: (() -> Unit)? = null,
     title: String? = null,
     tone: FeedbackTone = FeedbackTone.ERROR,
 ) {
@@ -103,10 +104,17 @@ internal fun ErrorBanner(
                     )
                 }
             }
-            if (actionLabel != null && onAction != null) {
+            if ((actionLabel != null && onAction != null) || onReportIssue != null) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = onAction) {
-                        Text(actionLabel, color = contentColor)
+                    if (actionLabel != null && onAction != null) {
+                        TextButton(onClick = onAction) {
+                            Text(actionLabel, color = contentColor)
+                        }
+                    }
+                    if (onReportIssue != null) {
+                        TextButton(onClick = onReportIssue) {
+                            Text("Reportar", color = contentColor)
+                        }
                     }
                 }
             }

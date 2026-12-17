@@ -61,7 +61,7 @@ private val OnboardingPages = listOf(
         icon = Icons.Filled.Settings,
         title = "Controla tu cooler por Bluetooth",
         body = "La app se conecta al enfriador RedMagic mediante Bluetooth de baja energía. " +
-            "No necesita internet ni cuenta: todo se queda en el teléfono."
+            "La conexión no necesita internet ni cuenta. Los diagnósticos solo se comparten si eliges reportar un problema."
     ),
     OnboardingPage(
         icon = Icons.Filled.LocationOn,

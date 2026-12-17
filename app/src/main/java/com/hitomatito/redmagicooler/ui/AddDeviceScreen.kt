@@ -71,7 +71,8 @@ fun AddDeviceScreen(
     modifier: Modifier = Modifier,
     connectionFeedback: ConnectionFeedback? = null,
     onDismissError: () -> Unit = {},
-    onErrorAction: (ConnectionRecoveryAction) -> Unit = {}
+    onErrorAction: (ConnectionRecoveryAction) -> Unit = {},
+    onReportIssue: () -> Unit = {}
 ) {
     // Detectar cuando se crea un perfil nuevo y navegar automáticamente
     LaunchedEffect(newlyCreatedProfileId) {
@@ -135,6 +136,7 @@ fun AddDeviceScreen(
                         tone = feedback.tone,
                         actionLabel = feedback.actionLabel,
                         onAction = feedback.action?.let { action -> { onErrorAction(action) } },
+                        onReportIssue = onReportIssue,
                         onDismiss = onDismissError,
                         modifier = Modifier.padding(top = 8.dp)
                     )

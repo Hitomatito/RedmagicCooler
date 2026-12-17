@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothGatt
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.util.Log
+import com.hitomatito.redmagicooler.ble.BleDiagnosticLog
 
 /**
  * Utilidades para manejo seguro de conexiones Bluetooth
@@ -29,6 +30,10 @@ object BleConnectionHelper {
             } ?: false
         } catch (e: Exception) {
             Log.w(tag, "Error al cerrar GATT: ${e.message}")
+            BleDiagnosticLog.recordFailure(
+                "Cierre GATT",
+                "No se pudo cerrar correctamente la conexión (${e.javaClass.simpleName})"
+            )
             false
         }
     }
@@ -48,6 +53,10 @@ object BleConnectionHelper {
             true
         } catch (e: Exception) {
             Log.w(tag, "Error al detener escaneo: ${e.message}")
+            BleDiagnosticLog.recordFailure(
+                "Cierre de escaneo",
+                "No se pudo detener el escaneo BLE (${e.javaClass.simpleName})"
+            )
             false
         }
     }

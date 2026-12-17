@@ -109,7 +109,8 @@ fun ProfileConfigScreen(
     modifier: Modifier = Modifier,
     connectionFeedback: ConnectionFeedback? = null,
     onDismissError: () -> Unit = {},
-    onErrorAction: (ConnectionRecoveryAction) -> Unit = {}
+    onErrorAction: (ConnectionRecoveryAction) -> Unit = {},
+    onReportIssue: () -> Unit = {}
 ) {
     var fanSpeed by remember(profile.fanSpeed) { mutableIntStateOf(profile.fanSpeed) }
     // Contador de solicitudes explícitas (chip/toque en pista): garantiza que
@@ -286,6 +287,7 @@ fun ProfileConfigScreen(
                     tone = connectionFeedback.tone,
                     actionLabel = connectionFeedback.actionLabel,
                     onAction = connectionFeedback.action?.let { action -> { onErrorAction(action) } },
+                    onReportIssue = onReportIssue,
                     onDismiss = onDismissError,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
