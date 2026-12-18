@@ -105,6 +105,7 @@ These proposals came from the 2026 critical-logic refactor review. The process d
 - One commander at a time: before `connect`/`connectByMac`/`requestReconnect`, callers must skip the call when `CoolerBleManager.isBusyWith(mac)` is true. Reconnecting while the link is up but `discoverServices()` is still pending tears down the GATT and surfaces as `Servicios descubiertos: 0`.
 - Both discovery failure paths (`onServicesDiscovered` with a non-success status, and a missing fan characteristic) must `scheduleReconnect()`; closing the GATT there without a retry leaves auto mode dead until the cooler is power-cycled.
 - `CoolerBleManager` queues GATT operations one at a time; Android drops bursted writes. Preserve the op queue when adding characteristics. A callback advances the queue only when it matches the in-flight op (by characteristic/descriptor instance; reads also complete via an early notification on the same characteristic). The 3 s op timeout force-advances by op identity, so a late callback after a timeout is ignored instead of popping the next in-flight op and dispatching two concurrent GATT ops.
+- BLE compatibility failures should log the model (when known), operation/characteristic, and Android GATT status or payload length using `Log.w`/`Log.e`, which remain in release. Never include the cooler MAC or raw payload bytes in warning/error diagnostics. `Log.d`/`Log.i` are stripped in release; README documents collecting `CoolerBleManager` and `CoolerService` Logcat entries for issue reports.
 
 ### Fan-speed range
 

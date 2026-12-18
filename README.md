@@ -174,6 +174,10 @@ Some coolers stop answering GATT service discovery after a disconnect: Android t
 
 Manual fan control is disabled while automatic mode is active. Turn automatic mode off to use the slider or the presets.
 
+**Reporting a cooler compatibility issue**
+
+Include the cooler model, phone model, Android version, the action that failed, and a Logcat capture taken while reproducing it. Filter for the BLE and service tags with `adb logcat -c` before reproducing, then run `adb logcat -d -s CoolerBleManager:W CoolerService:W`. The release build retains warning and error diagnostics; routine debug/info traffic is removed.
+
 </details>
 
 ## Known limitations
