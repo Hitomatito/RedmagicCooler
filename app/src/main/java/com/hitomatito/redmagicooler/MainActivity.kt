@@ -351,11 +351,23 @@ class MainActivity : ComponentActivity() {
                                     onNavigateToRGB = { rgbSheetProfileId = profile.id },
                                     onSetFanSpeed = { speed ->
                                         setFanSpeed(speed)
-                                        profileRepository.updateFanSpeed(profile.id, speed)
+                                        profileRepository.updateFanSpeed(
+                                            profile.id,
+                                            CoolerBleManager.normalizedFanSpeedPercent(speed),
+                                        )
                                     },
                                     onToggleAutoMode = { toggleAutoMode(profile.id) },
                                     onNoisePreferenceChange = { preference ->
                                         profileRepository.updateNoisePreference(profile.id, preference)
+                                    },
+                                    onCoolingEnabledChange = { enabled ->
+                                        CoolerBleManager.setCoolingEnabled(enabled)
+                                    },
+                                    onTemperatureWarningChange = { config ->
+                                        CoolerBleManager.writeTemperatureWarning(config)
+                                    },
+                                    onOverclockingChange = { enabled ->
+                                        CoolerBleManager.setOverclockingMode(enabled)
                                     },
                                     onConnect = { connectToProfile(profile) },
                                     onDisconnect = { disconnectFromCooler() },

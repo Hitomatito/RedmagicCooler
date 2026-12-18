@@ -7,8 +7,8 @@ import com.hitomatito.redmagicooler.model.CoolerBleConstants
  * Tipos de dispositivos cooler RedMagic/Nubia soportados.
  *
  * Detección basada en el protocolo real de la app oficial (cn.nubia.externdevice):
- * el cooler publicita el service UUID `00004a41-0000-1000-8000-00805f9b34fb` y/o
- * manufacturer data con company ID 2250 (0x08CA) y bytes [mainType=5][subType=gen].
+ * los coolers publicitan el service UUID `00004a41-0000-1000-8000-00805f9b34fb` y/o
+ * manufacturer data con company ID 2250 (0x08CA) y bytes [mainType=5][subType=modelo].
  * Ver CoolerBleConstants y CoolerBleDetector.
  */
 enum class CoolerDeviceType(
@@ -101,6 +101,16 @@ enum class CoolerDeviceType(
         description = "Versión profesional plus de sexta generación",
         imageRes = R.drawable.cooler_heat_sink_6_pro_plus,
         accentArgb = 0xFFFFA726
+    ),
+
+    // El manager oficial Jacket8Pro acepta manufacturer data [5, 8].
+    JACKET_8_PRO(
+        deviceName = "Heat Sink 8 Pro",
+        manufacturerSubTypes = listOf(8),
+        generation = 8,
+        description = "Cooler magnético RedMagic de octava generación",
+        imageRes = R.drawable.cooler_heat_sink_8_pro,
+        accentArgb = 0xFF26C6DA
     );
 
     companion object {
@@ -122,22 +132,18 @@ enum class CoolerDeviceType(
                 ?.takeIf { it.size >= 2 && (it[0].toInt() and 0xFF) == CoolerBleConstants.MANUFACTURER_MAIN_TYPE_FAN }
                 ?.let { it[1].toInt() and 0xFF }
 
+            return resolveType(subType, scanRecord.deviceName)
+        }
+
+        /** Resuelve nombres y manufacturer subtypes sin depender del framework BLE. */
+        internal fun resolveType(subType: Int?, bleName: String?): CoolerDeviceType? {
             val byManufacturer = subType?.let { s ->
                 entries.filter { s in it.manufacturerSubTypes }
             } ?: emptyList()
-
-            val name = scanRecord.deviceName
-            val byName = name?.let { n ->
-                entries.filter { it.matchesBleName(n) }
-            } ?: emptyList()
-
+            val byName = bleName?.let { n -> entries.filter { it.matchesBleName(n) } } ?: emptyList()
             val byBoth = byManufacturer.intersect(byName.toSet())
             return when {
                 byBoth.size == 1 -> byBoth.single()
-                // Desambiguación por modelo cuando manufacturer y nombre no deciden:
-                // subType 4 → Jacket4 (más probable sin evidencia de 6ª gen)
-                // subType 5 sin evidencia de "Pro" → Jacket5 Lite (más probable en G5)
-                // subType 6 → primera gen 6 (Jacket6)
                 byBoth.size > 1 -> preferBySubType(subType, byBoth)
                 byManufacturer.size == 1 -> byManufacturer.single()
                 byManufacturer.size > 1 -> preferBySubType(subType, byManufacturer)
@@ -169,11 +175,33 @@ enum class CoolerDeviceType(
     fun matchesBleName(bleName: String?): Boolean {
         if (bleName == null) return false
 
+        val officialAliasMatch = when (this) {
+            JACKET_1 -> bleName.contains("RedMagic Dual-core Cooler", ignoreCase = true) ||
+                bleName == "红魔双核散热背夹"
+            JACKET_2 -> bleName.contains("RedMagic Turbo Cooler", ignoreCase = true) ||
+                bleName == "红魔涡扇背夹"
+            JACKET_3 -> bleName.contains("Redmagic Magcooler", ignoreCase = true) ||
+                bleName == "红魔磁吸背夹"
+            JACKET_4 -> bleName.contains("RM Magcooler 4pro", ignoreCase = true)
+            JACKET_5 -> bleName.contains("RM Magcooler 5pro", ignoreCase = true)
+            JACKET_5_LITE -> bleName.contains("红魔散热器5")
+            JACKET_6 -> (bleName.contains("RM Magcooler 6", ignoreCase = true) &&
+                !bleName.contains("6pro", ignoreCase = true)) ||
+                (bleName.contains("红魔散热器6") && !bleName.contains("红魔散热器6pro"))
+            JACKET_6_PRO -> bleName.contains("RM Magcooler 6pro", ignoreCase = true) ||
+                bleName.contains("PA1246", ignoreCase = true) || bleName.contains("红魔散热器6pro")
+            JACKET_6_PRO_PLUS -> bleName.contains("REDMAGIC Cooler 6 pro+", ignoreCase = true)
+            JACKET_8_PRO -> bleName.contains("RM Magcooler 8pro", ignoreCase = true) ||
+                bleName.contains("rm_charge_clip8_pro", ignoreCase = true)
+        }
+        if (officialAliasMatch) return true
+
         val isRedMagicDevice = bleName.contains("Magcooler", ignoreCase = true) ||
                                bleName.contains("RM ", ignoreCase = true) ||
                                bleName.contains("RedMagic", ignoreCase = true) ||
                                bleName.contains("Red Magic", ignoreCase = true) ||
-                               bleName.contains("Nubia", ignoreCase = true)
+                               bleName.contains("Nubia", ignoreCase = true) ||
+                               bleName.contains("rm_charge_clip8_pro", ignoreCase = true)
 
         if (!isRedMagicDevice) {
             return false
@@ -192,7 +220,22 @@ enum class CoolerDeviceType(
             JACKET_6 -> n.contains("6") && !hasAny("pro")
             JACKET_6_PRO -> n.contains("6") && hasAny("pro") && !hasAny("plus", "pro+", "pro plus")
             JACKET_6_PRO_PLUS -> n.contains("6") && hasAny("plus", "pro+", "pro plus")
+            JACKET_8_PRO -> (n.contains("8") && hasAny("pro", "pro+")) ||
+                n.contains("rm_charge_clip8_pro", ignoreCase = true)
         }
     }
+
+    /** Byte BLE observado en la app oficial para alternar el auto de cada generación. */
+    fun autoModeCommand(enabled: Boolean): Byte = when (this) {
+        JACKET_6_PRO, JACKET_6_PRO_PLUS, JACKET_8_PRO -> if (enabled) 0x01 else 0x00
+        else -> 0x00
+    }
+
+    /** La app oficial implementa 0x1017 en los managers Jacket3, Jacket6 Pro y Jacket8 Pro. */
+    val supportsOverclocking: Boolean
+        get() = when (this) {
+            JACKET_1, JACKET_2 -> false
+            else -> true
+        }
 
 }

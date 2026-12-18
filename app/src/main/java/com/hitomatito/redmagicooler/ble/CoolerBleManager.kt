@@ -22,6 +22,14 @@ import com.hitomatito.redmagicooler.BlePermissionManager
 import com.hitomatito.redmagicooler.model.CoolerBleConstants
 import com.hitomatito.redmagicooler.model.LightEffect
 import com.hitomatito.redmagicooler.model.RGBConfig
+import com.hitomatito.redmagicooler.model.CoolerTemperatureWarning
+import com.hitomatito.redmagicooler.model.CoolerTemperatureWarningCodec
+import com.hitomatito.redmagicooler.model.CoolerOverclockingCodec
+import com.hitomatito.redmagicooler.model.CoolerFanSpeedCodec
+import com.hitomatito.redmagicooler.model.CoolerCoolingSwitchCodec
+import com.hitomatito.redmagicooler.model.Cooler8ProStatusCodec
+import com.hitomatito.redmagicooler.model.CoolerTemperatureWarningEvent
+import com.hitomatito.redmagicooler.model.Cooler8ProFanSpeedCodec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -88,6 +96,25 @@ object CoolerBleManager {
     // -1 = desconocido todavía
     private val _fanSpeedPercent = MutableStateFlow(-1)
     val fanSpeedPercent: StateFlow<Int> = _fanSpeedPercent.asStateFlow()
+    private val _coolingEnabled = MutableStateFlow<Boolean?>(null)
+    val coolingEnabled: StateFlow<Boolean?> = _coolingEnabled.asStateFlow()
+    private val _fanRpm = MutableStateFlow<Int?>(null)
+    val fanRpm: StateFlow<Int?> = _fanRpm.asStateFlow()
+    private val _coolerTemperatureCelsius = MutableStateFlow<Int?>(null)
+    val coolerTemperatureCelsius: StateFlow<Int?> = _coolerTemperatureCelsius.asStateFlow()
+    private val _fanPowerPercent = MutableStateFlow<Int?>(null)
+    val fanPowerPercent: StateFlow<Int?> = _fanPowerPercent.asStateFlow()
+    private val _fanLimitLevel = MutableStateFlow<Int?>(null)
+    val fanLimitLevel: StateFlow<Int?> = _fanLimitLevel.asStateFlow()
+    private val _outputLoadStatus = MutableStateFlow<Int?>(null)
+    val outputLoadStatus: StateFlow<Int?> = _outputLoadStatus.asStateFlow()
+    private val _temperatureWarningEvent = MutableStateFlow<CoolerTemperatureWarningEvent?>(null)
+    val temperatureWarningEvent: StateFlow<CoolerTemperatureWarningEvent?> = _temperatureWarningEvent.asStateFlow()
+
+    private val _temperatureWarning = MutableStateFlow<CoolerTemperatureWarning?>(null)
+    val temperatureWarning: StateFlow<CoolerTemperatureWarning?> = _temperatureWarning.asStateFlow()
+    private val _overclockingEnabled = MutableStateFlow<Boolean?>(null)
+    val overclockingEnabled: StateFlow<Boolean?> = _overclockingEnabled.asStateFlow()
 
     private val _events = MutableSharedFlow<BleEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<BleEvent> = _events.asSharedFlow()
@@ -110,12 +137,22 @@ object CoolerBleManager {
 
     @Volatile
     private var fanCharacteristic: BluetoothGattCharacteristic? = null
+    private var coolingSwitchCharacteristic: BluetoothGattCharacteristic? = null
+    private var reportedFanSpeedCharacteristic: BluetoothGattCharacteristic? = null
+    private var legacyFanRpmCharacteristic: BluetoothGattCharacteristic? = null
+    private var fanPowerCharacteristic: BluetoothGattCharacteristic? = null
+    private var legacyFanPowerCharacteristic: BluetoothGattCharacteristic? = null
     @Volatile
     private var lightCharacteristic: BluetoothGattCharacteristic? = null
     @Volatile
     private var autoModeCharacteristic: BluetoothGattCharacteristic? = null
     @Volatile
     private var temperatureCharacteristic: BluetoothGattCharacteristic? = null
+    private var coolerTemperatureCharacteristic: BluetoothGattCharacteristic? = null
+    @Volatile
+    private var temperatureWarningCharacteristic: BluetoothGattCharacteristic? = null
+    @Volatile
+    private var overclockingCharacteristic: BluetoothGattCharacteristic? = null
 
     // ------------------------------------------------ cola de operaciones GATT
     // Un solo op en vuelo: Android descarta escrituras si se lanzan en ráfaga
@@ -427,9 +464,26 @@ object CoolerBleManager {
 
     private fun clearCharacteristics() {
         fanCharacteristic = null
+        coolingSwitchCharacteristic = null
+        reportedFanSpeedCharacteristic = null
+        legacyFanRpmCharacteristic = null
+        fanPowerCharacteristic = null
+        legacyFanPowerCharacteristic = null
         lightCharacteristic = null
         autoModeCharacteristic = null
         temperatureCharacteristic = null
+        coolerTemperatureCharacteristic = null
+        temperatureWarningCharacteristic = null
+        overclockingCharacteristic = null
+        _temperatureWarning.value = null
+        _overclockingEnabled.value = null
+        _coolingEnabled.value = null
+        _fanRpm.value = null
+        _coolerTemperatureCelsius.value = null
+        _fanPowerPercent.value = null
+        _fanLimitLevel.value = null
+        _outputLoadStatus.value = null
+        _temperatureWarningEvent.value = null
         _fanSpeedPercent.value = -1
         discoveryTimeoutJob?.cancel()
         discoveryTimeoutJob = null
@@ -501,11 +555,50 @@ object CoolerBleManager {
     /** Escribe la velocidad (0-100 %). Devuelve true si se encoló la escritura. */
     fun setFanSpeed(percent: Int): Boolean {
         val characteristic = fanCharacteristic ?: return false
-        val raw = com.hitomatito.redmagicooler.model.CoolerBleConstants
-            .percentageToRaw(percent.coerceIn(0, 100))
+        val raw = rawFanSpeedFor(percent)
         return enqueueOp(
             WriteCharacteristicOp(characteristic, byteArrayOf(raw.toByte()), "fan speed $percent%")
         )
+    }
+
+    /** Velocidad equivalente tras aplicar el límite y los niveles informados por el 8 Pro. */
+    fun normalizedFanSpeedPercent(percent: Int): Int =
+        fanSpeedPercentage(rawFanSpeedFor(percent))
+
+    fun fanSpeedRawValue(percent: Int): Int = rawFanSpeedFor(percent)
+
+    private fun fanSpeedPercentage(raw: Int): Int =
+        if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+            Cooler8ProFanSpeedCodec.percentage(raw)
+        } else {
+            CoolerBleConstants.rawToPercentage(raw)
+        }
+
+    private fun rawFanSpeedFor(percent: Int): Int =
+        if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+            Cooler8ProFanSpeedCodec.rawForPercentage(percent, _fanLimitLevel.value)
+        } else {
+            CoolerBleConstants.percentageToRaw(percent)
+        }
+
+    /** Lee el estado del interruptor de enfriamiento común a los coolers. */
+    fun readCoolingSwitch(): Boolean {
+        val characteristic = coolingSwitchCharacteristic ?: return false
+        return enqueueOp(ReadCharacteristicOp(characteristic, "leer interruptor de enfriamiento"))
+    }
+
+    /** Cambia el interruptor de enfriamiento con los bytes oficiales 0x02/0x03. */
+    fun setCoolingEnabled(enabled: Boolean): Boolean {
+        val characteristic = coolingSwitchCharacteristic ?: return false
+        val enqueued = enqueueOp(
+            WriteCharacteristicOp(
+                characteristic,
+                byteArrayOf(CoolerCoolingSwitchCodec.command(enabled)),
+                "interruptor de enfriamiento ${if (enabled) "on" else "off"}",
+            ),
+        )
+        if (enqueued) _coolingEnabled.value = enabled
+        return enqueued
     }
 
     /** Escribe un comando RGB [efecto][R][G][B]. Devuelve true si se encoló. */
@@ -531,6 +624,50 @@ object CoolerBleManager {
         return enqueueOp(
             WriteCharacteristicOp(characteristic, byteArrayOf(command), "auto mode 0x%02x".format(command))
         )
+    }
+
+    /** Lee la configuración de alertas exclusiva del Heat Sink 8 Pro por 0x101F. */
+    fun readTemperatureWarning(): Boolean {
+        if (connectedCoolerDevice?.deviceType != CoolerDeviceType.JACKET_8_PRO) return false
+        val characteristic = temperatureWarningCharacteristic ?: return false
+        return enqueueOp(ReadCharacteristicOp(characteristic, "leer alertas temperatura 8 Pro"))
+    }
+
+    /** Escribe la configuración de protección del Heat Sink 8 Pro por 0x101F. */
+    fun writeTemperatureWarning(config: CoolerTemperatureWarning): Boolean {
+        if (connectedCoolerDevice?.deviceType != CoolerDeviceType.JACKET_8_PRO) return false
+        val characteristic = temperatureWarningCharacteristic ?: return false
+        val enqueued = enqueueOp(
+            WriteCharacteristicOp(
+                characteristic,
+                CoolerTemperatureWarningCodec.encodeConfiguration(config),
+                "configurar alertas temperatura 8 Pro",
+            ),
+        )
+        if (enqueued) _temperatureWarning.value = config
+        return enqueued
+    }
+
+    /** Lee el modo de overclock del Heat Sink 8 Pro mediante 0x1017. */
+    fun readOverclockingMode(): Boolean {
+        if (connectedCoolerDevice?.deviceType?.supportsOverclocking != true) return false
+        val characteristic = overclockingCharacteristic ?: return false
+        return enqueueOp(ReadCharacteristicOp(characteristic, "leer overclock 8 Pro"))
+    }
+
+    /** Escribe el modo de overclock según los bytes oficiales 0x01/0x00. */
+    fun setOverclockingMode(enabled: Boolean): Boolean {
+        if (connectedCoolerDevice?.deviceType?.supportsOverclocking != true) return false
+        val characteristic = overclockingCharacteristic ?: return false
+        val enqueued = enqueueOp(
+            WriteCharacteristicOp(
+                characteristic,
+                byteArrayOf(CoolerOverclockingCodec.command(enabled)),
+                "overclock 8 Pro ${if (enabled) "on" else "off"}",
+            ),
+        )
+        if (enqueued) _overclockingEnabled.value = enabled
+        return enqueued
     }
 
     /** Encola una operación en la cola FIFO del GATT. Devuelve false si no hay conexión. */
@@ -852,13 +989,44 @@ object CoolerBleManager {
 
         val fanService = gatt.getService(CoolerBleConstants.FAN_SERVICE_UUID)
         if (fanService != null) {
+            coolingSwitchCharacteristic = fanService.getCharacteristic(
+                UUID.fromString("00001011-0000-1000-8000-00805f9b34fb"),
+            )
             fanCharacteristic = fanService.getCharacteristic(CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID)
             lightCharacteristic = fanService.getCharacteristic(CoolerBleConstants.LIGHT_CONTROL_UUID)
             autoModeCharacteristic = fanService.getCharacteristic(CoolerBleConstants.AUTO_MODE_CONTROL_UUID)
             temperatureCharacteristic = fanService.getCharacteristic(CoolerBleConstants.TEMPERATURE_NOTIFICATION_UUID)
+            if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                coolerTemperatureCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("00001014-0000-1000-8000-00805f9b34fb"),
+                )
+                reportedFanSpeedCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("0000101c-0000-1000-8000-00805f9b34fb"),
+                )
+                legacyFanRpmCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("00001019-0000-1000-8000-00805f9b34fb"),
+                )
+                fanPowerCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("0000101d-0000-1000-8000-00805f9b34fb"),
+                )
+                legacyFanPowerCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("0000101a-0000-1000-8000-00805f9b34fb"),
+                )
+                temperatureWarningCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("0000101f-0000-1000-8000-00805f9b34fb"),
+                )
+            }
+            if (connectedCoolerDevice?.deviceType?.supportsOverclocking == true) {
+                overclockingCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("00001017-0000-1000-8000-00805f9b34fb"),
+                )
+            }
         } else {
             // Fallback: buscar en todos los servicios
             for (service in services) {
+                service.getCharacteristic(UUID.fromString("00001011-0000-1000-8000-00805f9b34fb"))?.let {
+                    coolingSwitchCharacteristic = it
+                }
                 service.getCharacteristic(CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID)?.let {
                     fanCharacteristic = it
                 }
@@ -870,6 +1038,31 @@ object CoolerBleManager {
                 }
                 service.getCharacteristic(CoolerBleConstants.TEMPERATURE_NOTIFICATION_UUID)?.let {
                     temperatureCharacteristic = it
+                }
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    service.getCharacteristic(UUID.fromString("00001014-0000-1000-8000-00805f9b34fb"))?.let {
+                        coolerTemperatureCharacteristic = it
+                    }
+                    service.getCharacteristic(UUID.fromString("0000101c-0000-1000-8000-00805f9b34fb"))?.let {
+                        reportedFanSpeedCharacteristic = it
+                    }
+                    service.getCharacteristic(UUID.fromString("00001019-0000-1000-8000-00805f9b34fb"))?.let {
+                        legacyFanRpmCharacteristic = it
+                    }
+                    service.getCharacteristic(UUID.fromString("0000101d-0000-1000-8000-00805f9b34fb"))?.let {
+                        fanPowerCharacteristic = it
+                    }
+                    service.getCharacteristic(UUID.fromString("0000101a-0000-1000-8000-00805f9b34fb"))?.let {
+                        legacyFanPowerCharacteristic = it
+                    }
+                    service.getCharacteristic(UUID.fromString("0000101f-0000-1000-8000-00805f9b34fb"))?.let {
+                        temperatureWarningCharacteristic = it
+                    }
+                }
+                if (connectedCoolerDevice?.deviceType?.supportsOverclocking == true) {
+                    service.getCharacteristic(UUID.fromString("00001017-0000-1000-8000-00805f9b34fb"))?.let {
+                        overclockingCharacteristic = it
+                    }
                 }
                 if (fanCharacteristic != null && lightCharacteristic != null) break
             }
@@ -901,7 +1094,25 @@ object CoolerBleManager {
         // una operación GATT a la vez sin necesidad de delays artificiales.
         enableNotifications(gatt, temperatureCharacteristic)
         enableNotifications(gatt, fanCharacteristic)
+        coolingSwitchCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer interruptor de enfriamiento inicial"))
+        }
         enqueueOp(ReadCharacteristicOp(fanCharacteristic!!, "leer fan speed inicial"))
+        reportedFanSpeedCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer velocidad reportada 8 Pro"))
+        }
+        legacyFanRpmCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer RPM 8 Pro"))
+        }
+        legacyFanPowerCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer potencia de ventilador 8 Pro"))
+        }
+        fanPowerCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer potencia actualizada 8 Pro"))
+        }
+        coolerTemperatureCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer temperatura reportada 8 Pro"))
+        }
         connectedCoolerDevice?.let { device ->
             _events.tryEmit(BleEvent.Connected(device))
         }
@@ -938,22 +1149,80 @@ object CoolerBleManager {
         val data = characteristic.value ?: return
         if (data.isEmpty()) return
         when (characteristic.uuid) {
+            UUID.fromString("00001011-0000-1000-8000-00805f9b34fb") -> {
+                _coolingEnabled.value = CoolerCoolingSwitchCodec.decode(data)
+            }
+            UUID.fromString("00001014-0000-1000-8000-00805f9b34fb") -> {
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    _coolerTemperatureCelsius.value = Cooler8ProStatusCodec.temperatureCelsius(data[0])
+                }
+            }
+            UUID.fromString("00001017-0000-1000-8000-00805f9b34fb") -> {
+                if (connectedCoolerDevice?.deviceType?.supportsOverclocking == true) {
+                    _overclockingEnabled.value = CoolerOverclockingCodec.decode(data)
+                }
+            }
+            UUID.fromString("0000101f-0000-1000-8000-00805f9b34fb") -> {
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    _temperatureWarning.value = CoolerTemperatureWarningCodec.decode(data)
+                    Log.d(TAG, "Configuración de alertas térmicas del Heat Sink 8 Pro recibida")
+                }
+            }
             CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID -> {
-                val raw = data[0].toInt() and 0xFF
-                val percent = com.hitomatito.redmagicooler.model.CoolerBleConstants.rawToPercentage(raw)
-                _fanSpeedPercent.value = percent
-                _events.tryEmit(BleEvent.FanSpeedChanged(raw, percent))
-                Log.d(TAG, "Fan speed: raw=$raw → $percent%")
+                emitFanSpeed(data)
+            }
+            UUID.fromString("0000101c-0000-1000-8000-00805f9b34fb") -> {
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    _fanRpm.value = CoolerFanSpeedCodec.decodeRpm(data)
+                }
+            }
+            UUID.fromString("00001019-0000-1000-8000-00805f9b34fb") -> {
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    _fanRpm.value = CoolerFanSpeedCodec.decodeRpm(data)
+                }
+            }
+            UUID.fromString("0000101a-0000-1000-8000-00805f9b34fb"),
+            UUID.fromString("0000101d-0000-1000-8000-00805f9b34fb"),
+            -> {
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    _fanPowerPercent.value = data[0].toInt() and 0xFF
+                }
             }
             CoolerBleConstants.TEMPERATURE_NOTIFICATION_UUID -> {
-                val raw = data[0].toInt() and 0xFF
-                _events.tryEmit(BleEvent.TemperatureRaw(raw))
-                Log.d(TAG, "Temperature raw: $raw")
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    handleHeatSink8ProStatus(data)
+                } else {
+                    val raw = data[0].toInt() and 0xFF
+                    _events.tryEmit(BleEvent.TemperatureRaw(raw))
+                    Log.d(TAG, "Temperature raw: $raw")
+                }
             }
             else -> {
                 Log.d(TAG, "Notification en ${characteristic.uuid}: ${data.joinToString(" ") { "%02x".format(it) }}")
             }
         }
+    }
+
+    private fun emitFanSpeed(data: ByteArray) {
+        val raw = CoolerFanSpeedCodec.decodeRaw(data) ?: return
+        val percent = fanSpeedPercentage(raw)
+        _fanSpeedPercent.value = percent
+        _events.tryEmit(BleEvent.FanSpeedChanged(raw, percent))
+        Log.d(TAG, "Fan speed: raw=$raw → $percent%")
+    }
+
+    private fun handleHeatSink8ProStatus(data: ByteArray) {
+        val frame = Cooler8ProStatusCodec.decode(data) ?: return
+        when (frame.mode) {
+            2 -> emitFanSpeed(byteArrayOf(frame.values[0]))
+            4 -> _coolerTemperatureCelsius.value = Cooler8ProStatusCodec.temperatureCelsius(frame.values[0])
+            5 -> _outputLoadStatus.value = frame.values[0].toInt() and 0xFF
+            7 -> _fanLimitLevel.value = Cooler8ProFanSpeedCodec.decodeLimit(frame.values)
+            8 -> _fanRpm.value = CoolerFanSpeedCodec.decodeRpm(frame.values)
+            9 -> _fanPowerPercent.value = frame.values[0].toInt() and 0xFF
+            10 -> _temperatureWarningEvent.value = Cooler8ProStatusCodec.warningEvent(frame.values)
+        }
+        Log.d(TAG, "Estado 8 Pro recibido: modo=${frame.mode}")
     }
 
     // ------------------------------------------------ escaneo (callback)

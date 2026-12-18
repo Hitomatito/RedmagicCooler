@@ -186,6 +186,14 @@ class CoolerService : Service() {
                             updateNotification(currentNotificationState("Esperando cooler del perfil"))
                             return@collect
                         }
+                        activeProfile?.let { profile ->
+                            if (profile.deviceType.autoModeCommand(enabled = true) != 0.toByte() && profile.isAutoMode) {
+                                val command = profile.deviceType.autoModeCommand(enabled = true)
+                                if (!CoolerBleManager.setAutoMode(command)) {
+                                    Log.w(TAG, "No se pudo encolar la activación de auto del Heat Sink 8 Pro")
+                                }
+                            }
+                        }
                         // Rearmar el guard de comandos: tras el reconectado el cooler puede
                         // estar en una velocidad fisica distinta de la ultima comandada.
                         lastCommandedSpeed = -1
@@ -324,6 +332,12 @@ class CoolerService : Service() {
                         val conexionEnCurso = CoolerBleManager.isBusyWith(deviceMac)
                         if (yaConectado || conexionEnCurso) {
                             logDebug("Ya conectado al cooler. No hace falta reconectar (modo automático)")
+                            val autoCommand = deviceType.autoModeCommand(enabled = true)
+                            if (yaConectado && autoCommand != 0.toByte() &&
+                                !CoolerBleManager.setAutoMode(autoCommand)
+                            ) {
+                                Log.w(TAG, "No se pudo encolar la activación de auto de ${deviceType.deviceName}")
+                            }
                             pendingRGBConfig?.let { cfg ->
                                 CoolerBleManager.applyPendingRGB(cfg)
                                 pendingRGBConfig = null
@@ -513,7 +527,9 @@ class CoolerService : Service() {
         // entonces: si el usuario reactiva el modo auto durante los 2000 ms de gracia,
         // la orden de paro diferida con el startId obsoleto se ignora y la sesión
         // automática recién iniciada sobrevive (evita la carrera descrita en el plan).
-        if (!CoolerBleManager.setAutoMode()) {
+        val manualCommand = activeProfile?.deviceType?.autoModeCommand(enabled = false)
+            ?: CoolerBleConstants.AUTO_MODE_COMMAND
+        if (!CoolerBleManager.setAutoMode(manualCommand)) {
             Log.e(TAG, "No se pudo escribir el comando de cambio a modo manual")
             // Sin GATT el cooler puede seguir en auto, pero gana la intención del usuario:
             // apagamos el control automático de la app para no dejar el switch trabado
@@ -891,12 +907,13 @@ class CoolerService : Service() {
     
     @Suppress("DEPRECATION")
     private fun setFanSpeed(speed: Int): Boolean {
-        if (!CoolerBleManager.setFanSpeed(speed)) {
+        val normalized = CoolerBleManager.normalizedFanSpeedPercent(speed)
+        if (!CoolerBleManager.setFanSpeed(normalized)) {
             logDebug("Saltando ajuste de velocidad: no conectado")
             return false
         }
-        val clamped = speed.coerceIn(0, 100)
-        val rawValue = CoolerBleConstants.percentageToRaw(clamped)
+        val clamped = normalized.coerceIn(0, 100)
+        val rawValue = CoolerBleManager.fanSpeedRawValue(clamped)
         val previousSpeed = currentSpeed
         currentSpeed = clamped
         lastCommandedSpeed = clamped
