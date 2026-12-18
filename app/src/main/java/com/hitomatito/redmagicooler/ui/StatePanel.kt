@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -45,51 +46,69 @@ internal fun ErrorBanner(
     modifier: Modifier = Modifier,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    title: String? = null,
+    tone: FeedbackTone = FeedbackTone.ERROR,
 ) {
+    val containerColor = when (tone) {
+        FeedbackTone.ERROR -> MaterialTheme.colorScheme.errorContainer
+        FeedbackTone.INFO -> MaterialTheme.colorScheme.secondaryContainer
+    }
+    val contentColor = when (tone) {
+        FeedbackTone.ERROR -> MaterialTheme.colorScheme.onErrorContainer
+        FeedbackTone.INFO -> MaterialTheme.colorScheme.onSecondaryContainer
+    }
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.errorContainer
+            containerColor = containerColor
         ),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, top = 8.dp, end = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Filled.Warning,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier.size(24.dp)
-            )
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier.weight(1f)
-            )
-            if (actionLabel != null && onAction != null) {
-                TextButton(onClick = onAction) {
+        Column(modifier = Modifier.padding(start = 14.dp, top = 8.dp, end = 8.dp, bottom = 4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = if (tone == FeedbackTone.ERROR) Icons.Filled.Warning else Icons.Filled.Info,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(22.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    if (title != null) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            color = contentColor
+                        )
+                    }
                     Text(
-                        text = actionLabel,
-                        color = MaterialTheme.colorScheme.onErrorContainer
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = contentColor
+                    )
+                }
+                IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Descartar aviso",
+                        tint = contentColor
                     )
                 }
             }
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = "Descartar error",
-                    tint = MaterialTheme.colorScheme.onErrorContainer
-                )
+            if (actionLabel != null && onAction != null) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onAction) {
+                        Text(actionLabel, color = contentColor)
+                    }
+                }
             }
         }
     }

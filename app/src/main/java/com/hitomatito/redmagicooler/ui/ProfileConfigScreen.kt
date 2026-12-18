@@ -75,6 +75,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.hitomatito.redmagicooler.ThermalLogic
 import com.hitomatito.redmagicooler.ThermalMonitor
 import com.hitomatito.redmagicooler.ThermalMonitorManager
@@ -125,8 +126,9 @@ fun ProfileConfigScreen(
     onDeleteProfile: () -> Unit,
     onRenameProfile: (String) -> Unit,
     modifier: Modifier = Modifier,
-    connectionError: String? = null,
+    connectionFeedback: ConnectionFeedback? = null,
     onDismissError: () -> Unit = {},
+    onErrorAction: (ConnectionRecoveryAction) -> Unit = {},
     statusOverrideForTesting: CoolerProfileUiStatus? = null,
 ) {
     var fanSpeed by remember(profile.fanSpeed) { mutableIntStateOf(profile.fanSpeed) }
@@ -322,55 +324,61 @@ fun ProfileConfigScreen(
             modifier = modifier
                 .fillMaxSize()
                 .padding(paddingValues)
-                .verticalScroll(scrollState)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Aviso persistente: el cooler deja de responder tras reconectar
-            if (connectionError != null) {
-                ConnectionErrorBanner(
-                    message = connectionError,
-                    onDismiss = onDismissError
+            if (connectionFeedback != null) {
+                ErrorBanner(
+                    title = connectionFeedback.title,
+                    message = connectionFeedback.message,
+                    tone = connectionFeedback.tone,
+                    actionLabel = connectionFeedback.actionLabel,
+                    onAction = connectionFeedback.action?.let { action -> { onErrorAction(action) } },
+                    onDismiss = onDismissError,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
             }
 
-            // Imagen del modelo y estado de conexión
-            ProfileHeroCard(
-                profile = profile,
-                isConnecting = isConnecting,
-                onConnect = onConnect,
-                onDisconnect = onDisconnect
-            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // Imagen del modelo y estado de conexión
+                ProfileHeroCard(
+                    profile = profile,
+                    isConnecting = isConnecting,
+                    onConnect = onConnect,
+                    onDisconnect = onDisconnect
+                )
 
-            if (profile.isConnected) {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text("Interruptor de enfriamiento", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Activa o desactiva la refrigeración del cooler.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (coolingEnabled == null) {
-                            Text("Leyendo estado del cooler…", modifier = Modifier.padding(top = 8.dp))
-                        } else {
-                            WarningSwitchRow(
-                                "Refrigeración activada",
-                                coolingEnabled == true,
-                                onCoolingEnabledChange,
+                if (profile.isConnected) {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text("Interruptor de enfriamiento", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Activa o desactiva la refrigeración del cooler.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            if (coolingEnabled == null) {
+                                Text("Leyendo estado del cooler…", modifier = Modifier.padding(top = 8.dp))
+                            } else {
+                                WarningSwitchRow(
+                                    "Refrigeración activada",
+                                    coolingEnabled == true,
+                                    onCoolingEnabledChange,
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            // Control RGB (disponible si está conectado)
-            if (profile.isConnected || profile.isAutoMode) {
-                RgbCard(
-                    profile = profile,
-                    onNavigateToRGB = onNavigateToRGB
-                )
-            }
+                // Control RGB disponible si está conectado o en auto.
+                if (profile.isConnected || profile.isAutoMode) {
+                    RgbCard(profile = profile, onNavigateToRGB = onNavigateToRGB)
+                }
 
             if (profile.deviceType == CoolerDeviceType.JACKET_8_PRO && profile.isConnected) {
                 Cooler8ProDiagnosticsCard(
@@ -420,38 +428,41 @@ fun ProfileConfigScreen(
                 }
             }
 
-            // Monitor térmico: el flujo se lee dentro de la tarjeta para que
-            // cada lectura no recomponga el resto de la pantalla.
-            ThermalCard(
-                thermalDataFlow = thermalDataFlow,
-                isAutoMode = profile.isAutoMode,
-                isConnecting = isConnecting,
-                isMacBound = profile.macAddress.isNotBlank(),
-                onToggleAutoMode = onToggleAutoMode
-            )
-
-            NoisePreferenceCard(
-                value = profile.noisePreference,
-                onCommit = { onNoisePreferenceChange(it) },
-            )
-
-            // Control de velocidad (solo si está conectado)
-            if (profile.isConnected) {
-                SpeedControlCard(
-                    fanSpeed = fanSpeed,
+                // Monitor térmico: el flujo se lee dentro de la tarjeta para que
+                // cada lectura no recomponga el resto de la pantalla.
+                ThermalCard(
+                    thermalDataFlow = thermalDataFlow,
                     isAutoMode = profile.isAutoMode,
-                    isApplying = isApplying,
-                    onSpeedChange = {
-                        pendingUserSpeed = it
-                        fanSpeed = it
-                    },
-                    onApplySpeed = { speedRequest++ },
-                    onDraggingChange = { isDragging = it }
+                    isConnecting = isConnecting,
+                    isMacBound = profile.macAddress.isNotBlank(),
+                    onToggleAutoMode = onToggleAutoMode
                 )
-            }
 
-            // Información del perfil
-            ProfileInfoCard(profile = profile)
+                if (profile.isAutoMode) {
+                    NoisePreferenceCard(
+                        value = profile.noisePreference,
+                        onCommit = { onNoisePreferenceChange(it) },
+                    )
+                }
+
+                // Control de velocidad (solo si está conectado)
+                if (profile.isConnected) {
+                    SpeedControlCard(
+                        fanSpeed = fanSpeed,
+                        isAutoMode = profile.isAutoMode,
+                        isApplying = isApplying,
+                        onSpeedChange = {
+                            pendingUserSpeed = it
+                            fanSpeed = it
+                        },
+                        onApplySpeed = { speedRequest++ },
+                        onDraggingChange = { isDragging = it }
+                    )
+                }
+
+                // Información del perfil
+                ProfileInfoCard(profile = profile)
+            }
         }
     }
 }
@@ -553,7 +564,8 @@ private fun ProfileHeroCard(
 ) {
     val isInAutoMode = profile.isAutoMode
     val connected = profile.isConnected
-    val glowColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+    val accent = Color(profile.deviceType.accentArgb)
+    val glowColor = accent.copy(alpha = 0.24f)
     val glowColors = remember(glowColor) { listOf(glowColor, Color.Transparent) }
 
     Card(
@@ -569,7 +581,7 @@ private fun ProfileHeroCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(232.dp)
+                    .height(188.dp)
                     .drawBehind {
                         drawRect(
                             brush = Brush.radialGradient(
@@ -589,6 +601,21 @@ private fun ProfileHeroCard(
                         .fillMaxSize()
                         .padding(horizontal = 32.dp, vertical = 16.dp)
                 )
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(14.dp),
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.9f)
+                ) {
+                    Text(
+                        text = "GEN ${profile.deviceType.generation}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent,
+                        letterSpacing = 0.7.sp,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                    )
+                }
             }
 
             Row(
@@ -603,10 +630,10 @@ private fun ProfileHeroCard(
                         .size(10.dp)
                         .clip(CircleShape)
                         .background(
-                            if (connected || isInAutoMode) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.outline
+                            when {
+                                connected -> MaterialTheme.colorScheme.tertiary
+                                isInAutoMode -> MaterialTheme.colorScheme.secondary
+                                else -> MaterialTheme.colorScheme.outline
                             }
                         )
                 )
@@ -627,9 +654,18 @@ private fun ProfileHeroCard(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = if (isInAutoMode) "Servicio en segundo plano" else profile.macAddress,
+                        text = when {
+                            isInAutoMode && connected -> "Control automático activo"
+                            isInAutoMode -> "Esperando al cooler · reintento automático"
+                            connected -> "Conectado · ${maskMacAddress(profile.macAddress)}"
+                            else -> "Perfil ${profile.deviceType.generation}ª generación"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = when {
+                            connected -> MaterialTheme.colorScheme.tertiary
+                            isInAutoMode -> MaterialTheme.colorScheme.secondary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -648,12 +684,12 @@ private fun ProfileHeroCard(
 
                     isInAutoMode -> Surface(
                         shape = CircleShape,
-                        color = MaterialTheme.colorScheme.tertiaryContainer
+                            color = MaterialTheme.colorScheme.primaryContainer
                     ) {
                         Text(
                             text = "AUTO",
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
@@ -791,9 +827,9 @@ private fun ThermalCard(
     }
     val hasReading = snapshot.sampleAtElapsedMs > 0L && primaryTemp > 0f
     val primaryColor = when (tempLevelForSignal(primaryTemp)) {
-        ThermalMonitor.TempLevel.SAFE -> MaterialTheme.colorScheme.onSurface
-        ThermalMonitor.TempLevel.WARM -> MaterialTheme.colorScheme.tertiary
-        ThermalMonitor.TempLevel.HOT,
+        ThermalMonitor.TempLevel.SAFE -> MaterialTheme.colorScheme.tertiary
+        ThermalMonitor.TempLevel.WARM -> Color(0xFFFFC15A)
+        ThermalMonitor.TempLevel.HOT -> Color(0xFFFF784F)
         ThermalMonitor.TempLevel.CRITICAL -> MaterialTheme.colorScheme.error
     }
 
@@ -1211,57 +1247,6 @@ private fun InfoRow(label: String, value: String) {
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.Medium
         )
-    }
-}
-
-/**
- * Aviso persistente de conexión. A diferencia de un snackbar, no desaparece solo:
- * el mensaje de reconexión tiene que quedar visible hasta que el usuario lo lea.
- */
-@Composable
-private fun ConnectionErrorBanner(
-    message: String,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.errorContainer
-        )
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, top = 12.dp, end = 8.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Filled.Warning,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier.size(24.dp)
-            )
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier.weight(1f)
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End
-        ) {
-            TextButton(onClick = onDismiss) {
-                Text(
-                    text = "Entendido",
-                    color = MaterialTheme.colorScheme.onErrorContainer
-                )
-            }
-        }
     }
 }
 
