@@ -1,0 +1,83 @@
+name: Reportar un error de conexión BLE
+description: Reporta problemas al buscar, conectar o controlar un cooler y adjunta el diagnóstico de la app.
+title: "[Conexión BLE] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Usa este formulario para problemas al buscar, conectar o comunicarse con un cooler REDMAGIC/Nubia.
+
+        Si estás usando la app, pulsa **Reportar** para generar el archivo de diagnóstico y guárdalo en Descargas. Adjunta ese archivo en el campo de abajo antes de enviar la issue. El archivo generado por la app omite la dirección MAC y las lecturas térmicas.
+  - type: input
+    id: cooler-model
+    attributes:
+      label: Modelo del cooler
+      description: Si no lo conoces, déjalo vacío. La app puede detectar el modelo automáticamente.
+      placeholder: Ej. Heat Sink 5 Pro
+    validations:
+      required: false
+  - type: input
+    id: detected-model
+    attributes:
+      label: Modelo detectado por la app
+      description: Copia el modelo sugerido en el reporte si aparece.
+      placeholder: No identificado
+    validations:
+      required: false
+  - type: input
+    id: phone-model
+    attributes:
+      label: Teléfono
+      description: Marca y modelo del teléfono.
+      placeholder: Ej. Xiaomi M2102J20SG
+    validations:
+      required: false
+  - type: input
+    id: android-version
+    attributes:
+      label: Versión de Android
+      placeholder: Ej. Android 16
+    validations:
+      required: false
+  - type: input
+    id: app-version
+    attributes:
+      label: Versión de Redmagic Cooler
+      placeholder: Ej. 1.4.2
+    validations:
+      required: false
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: ¿Qué ocurrió?
+      description: Indica qué intentabas hacer, qué pasó y qué esperabas que ocurriera.
+      placeholder: Describe el error que viste en la app.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction-steps
+    attributes:
+      label: Pasos para reproducir
+      description: Si puedes repetir el error, indica los pasos.
+      placeholder: |
+        1. Enciende el cooler...
+        2. Abre la app y busca el dispositivo...
+        3. Describe el resultado.
+    validations:
+      required: false
+  - type: textarea
+    id: connection-context
+    attributes:
+      label: Contexto de conexión
+      description: Estado BLE, Bluetooth, permisos y modo automático. La app precarga esta información cuando abre el formulario.
+      placeholder: La app no pudo recopilar este contexto.
+    validations:
+      required: false
+  - type: upload
+    id: diagnostic-file
+    attributes:
+      label: Archivo de diagnóstico BLE
+      description: Adjunta el archivo redmagic-cooler-diagnostico-*.txt que guardaste en Descargas.
+    validations:
+      required: true
+      accept: ".txt"

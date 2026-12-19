@@ -845,6 +845,16 @@ class MainActivity : ComponentActivity() {
             CoolerBleManager.state.collect { managerState ->
                 isConnected = managerState == CoolerBleManager.ConnectionState.CONNECTED
                 isScanning = managerState == CoolerBleManager.ConnectionState.SCANNING
+                if (manualScanInFlight &&
+                    (managerState == CoolerBleManager.ConnectionState.CONNECTING ||
+                        managerState == CoolerBleManager.ConnectionState.CONNECTED)
+                ) {
+                    manualScanTimeoutJob?.cancel()
+                    manualScanTimeoutJob = null
+                    if (managerState == CoolerBleManager.ConnectionState.CONNECTING) {
+                        statusMessage = "Conectando con el cooler..."
+                    }
+                }
             }
         }
         monitoringScope.launch {
@@ -864,6 +874,8 @@ class MainActivity : ComponentActivity() {
                         pendingDeviceName = event.device.bleName
                         pendingDeviceRssi = event.device.rssi
                         pendingNewDeviceType = event.device.deviceType
+                        manualScanTimeoutJob?.cancel()
+                        manualScanTimeoutJob = null
                         manualScanInFlight = false
                         isConnecting = false
                         statusMessage = "Conectado"
@@ -877,6 +889,8 @@ class MainActivity : ComponentActivity() {
                             profileRepository.updateConnectionState(pid, false)
                         }
                         currentConnectedProfileId = null
+                        manualScanTimeoutJob?.cancel()
+                        manualScanTimeoutJob = null
                         manualScanInFlight = false
                         isConnecting = false
                     }
@@ -892,6 +906,8 @@ class MainActivity : ComponentActivity() {
                         } else {
                             connectionFeedback?.title ?: "No se pudo conectar"
                         }
+                        manualScanTimeoutJob?.cancel()
+                        manualScanTimeoutJob = null
                         manualScanInFlight = false
                         isConnecting = false
                         isScanning = false
@@ -921,6 +937,10 @@ class MainActivity : ComponentActivity() {
         }
 
         if (!bluetoothAdapter.isEnabled) {
+            BleDiagnosticLog.recordFailure(
+                "Bluetooth",
+                "Bluetooth está desactivado al iniciar una conexión manual"
+            )
             statusMessage = "Bluetooth desactivado"
             Toast.makeText(this, "Por favor, activa Bluetooth primero", Toast.LENGTH_SHORT).show()
             return
@@ -963,6 +983,10 @@ class MainActivity : ComponentActivity() {
                 startScanForDevice(deviceType)
             } else {
                 Log.e(TAG, "Permisos BLE criticos denegados: ${result.denied}")
+                BleDiagnosticLog.recordFailure(
+                    "Permisos Bluetooth",
+                    "Permisos BLE denegados al buscar cooler: ${result.denied.joinToString(", ")}"
+                )
                 statusMessage = "Permisos denegados"
                 permissionDenied = true
             }
@@ -1022,11 +1046,24 @@ class MainActivity : ComponentActivity() {
                 
                 if (manualScanInFlight) {
                     runOnUiThread {
-                        BleDiagnosticLog.recordFailure(
-                            "Escaneo agotado",
-                            "La búsqueda manual de ${deviceType.deviceName} terminó sin encontrar un cooler compatible"
-                        )
-                        cancelScan()
+                        val managerState = CoolerBleManager.state.value
+                        if (managerState == CoolerBleManager.ConnectionState.CONNECTING ||
+                            managerState == CoolerBleManager.ConnectionState.CONNECTED
+                        ) {
+                            manualScanTimeoutJob = null
+                            return@runOnUiThread
+                        }
+                        if (managerState == CoolerBleManager.ConnectionState.SCANNING) {
+                            CoolerBleManager.stopScan("tiempo agotado")
+                            BleDiagnosticLog.recordFailure(
+                                "Escaneo agotado",
+                                "La búsqueda manual de ${deviceType.deviceName} terminó sin encontrar un cooler compatible"
+                            )
+                        }
+                        manualScanTimeoutJob = null
+                        manualScanInFlight = false
+                        isScanning = false
+                        isConnecting = false
                         connectionFeedback = connectionFeedbackForScanTimeout(deviceType.deviceName)
                         statusMessage = connectionFeedback?.title ?: "No se encontró el dispositivo"
                     }
@@ -1059,7 +1096,7 @@ class MainActivity : ComponentActivity() {
         manualScanTimeoutJob?.cancel()
         manualScanTimeoutJob = null
         manualScanInFlight = false
-        CoolerBleManager.stopScan()
+        CoolerBleManager.stopScan("cancelado por el usuario")
         isScanning = false
         isConnecting = false
         statusMessage = "Escaneo cancelado"

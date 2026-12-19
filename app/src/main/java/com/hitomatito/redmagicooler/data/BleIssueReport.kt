@@ -73,6 +73,14 @@ object BleIssueReport {
         val bluetoothStatus = bluetoothStatus(app)
         val permissionStatus = permissionStatus(app)
         val connectionState = CoolerBleManager.state.value.name
+        val connectionContext = buildString {
+            appendLine("Modelo seleccionado en la app: $selectedModel")
+            appendLine("Estado BLE: $connectionState")
+            appendLine("Bluetooth: $bluetoothStatus")
+            appendLine("Permisos BLE: $permissionStatus")
+            detectedModel.source?.let { appendLine("Origen del modelo detectado: $it") }
+            append("Modo automático: ${if (isAutomaticMode) "activo" else "inactivo"}")
+        }
         val candidates = BleDiagnosticLog.recentCandidates()
         val entries = BleDiagnosticLog.recentEntries()
         val currentFailureTime = BleDiagnosticLog.latestFailure()?.timestampMs ?: 0L
@@ -130,33 +138,17 @@ object BleIssueReport {
         }
 
         val issueTitle = "[Conexión BLE] $modelLabel"
-        val issueBody = buildString {
-            appendLine("## Problema")
-            appendLine(safeDescription)
-            appendLine()
-            appendLine("## Cooler")
-            appendLine("- Modelo indicado: $modelLabel")
-            appendLine("- Modelo detectado automáticamente: ${detectedModel.name}")
-            detectedModel.source?.let { appendLine("- Origen del modelo BLE: $it") }
-            appendLine("- Modelo seleccionado en la app: $selectedModel")
-            appendLine()
-            appendLine("## Entorno")
-            appendLine("- Teléfono: $phoneLabel")
-            appendLine("- Android: $androidLabel")
-            appendLine("- Aplicación: $version")
-            appendLine("- Estado BLE al crear el informe: $connectionState")
-            appendLine("- Bluetooth: $bluetoothStatus")
-            appendLine("- Permisos BLE: $permissionStatus")
-            appendLine("- Modo automático: ${if (isAutomaticMode) "activo" else "inactivo"}")
-            appendLine()
-            appendLine("## Diagnóstico")
-            appendLine("La aplicación guardó el archivo `$fileName` con los eventos BLE recientes.")
-            appendLine("Adjunta ese archivo antes de enviar la issue. Omite las direcciones MAC.")
-        }
         val issueUrl = Uri.parse("https://github.com/Hitomatito/RedmagicCooler/issues/new")
             .buildUpon()
+            .appendQueryParameter("template", "ble-connection.yml")
             .appendQueryParameter("title", issueTitle)
-            .appendQueryParameter("body", issueBody)
+            .appendQueryParameter("cooler-model", modelLabel)
+            .appendQueryParameter("detected-model", detectedModel.name)
+            .appendQueryParameter("phone-model", phoneLabel)
+            .appendQueryParameter("android-version", androidLabel)
+            .appendQueryParameter("app-version", version)
+            .appendQueryParameter("what-happened", safeDescription)
+            .appendQueryParameter("connection-context", connectionContext)
             .build()
             .toString()
 
@@ -209,10 +201,14 @@ object BleIssueReport {
         val names = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             listOf(
                 Manifest.permission.BLUETOOTH_SCAN to "escaneo",
-                Manifest.permission.BLUETOOTH_CONNECT to "conexión"
+                Manifest.permission.BLUETOOTH_CONNECT to "conexión",
+                Manifest.permission.BLUETOOTH_ADVERTISE to "anuncios Bluetooth"
             )
         } else {
-            listOf(Manifest.permission.ACCESS_FINE_LOCATION to "ubicación")
+            listOf(
+                Manifest.permission.ACCESS_FINE_LOCATION to "ubicación precisa",
+                Manifest.permission.ACCESS_COARSE_LOCATION to "ubicación aproximada"
+            )
         }
         return names.joinToString(", ") { (permission, label) ->
             val granted = ContextCompat.checkSelfPermission(context, permission) ==

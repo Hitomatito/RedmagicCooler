@@ -66,7 +66,9 @@ object CoolerBleManager {
     private const val MAX_RECONNECT_ATTEMPTS = 5
     /** Guardia de baja frecuencia cuando el modo automático sigue activo. */
     private const val PERSISTENT_RECONNECT_INTERVAL_MS = 60_000L
+    private const val CONNECTION_DIAGNOSTIC_TIMEOUT_MS = 30_000L
     private const val DISCOVERY_TIMEOUT_MS = 10000L
+    private const val DISCOVERY_RETRY_TIMEOUT_MS = 10000L
     private const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
     private const val PREFS_DEAD_OBJECT = "cooler_ble_prefs"
     private const val KEY_DEAD_OBJECT_COUNT = "dead_object_count"
@@ -123,7 +125,10 @@ object CoolerBleManager {
     private var appContext: Context? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var scanTimeoutJob: Job? = null
+    private var connectionDiagnosticTimeoutJob: Job? = null
     private var discoveryTimeoutJob: Job? = null
+    private val scanStatsLock = Any()
+    private var scanResultCount = 0
 
     @Volatile
     private var bluetoothGatt: BluetoothGatt? = null
@@ -313,6 +318,7 @@ object CoolerBleManager {
         scanTargetMac = targetMac
         scanTargetType = targetType
         scanIsReconnectAttempt = isReconnectAttempt
+        synchronized(scanStatsLock) { scanResultCount = 0 }
         BleDiagnosticLog.record(
             "Escaneo iniciado",
             "modo=${if (lowLatency) "interactivo" else "bajo consumo"}, " +
@@ -332,6 +338,7 @@ object CoolerBleManager {
             scanner.startScan(null, settings, scanCallback)
         } catch (e: Exception) {
             Log.e(TAG, "Error iniciando escaneo: ${e.message}", e)
+            recordScanSummary("inicio rechazado por Android")
             BleDiagnosticLog.recordFailure(
                 "Escaneo",
                 "Android rechazó el inicio del escaneo (${e.javaClass.simpleName})"
@@ -346,11 +353,11 @@ object CoolerBleManager {
             delay(SCAN_TIMEOUT_MS)
             if (isScanning && !isConnected) {
                 Log.d(TAG, "Timeout de escaneo ($SCAN_TIMEOUT_MS ms), deteniendo")
+                stopScan("tiempo agotado")
                 BleDiagnosticLog.recordFailure(
                     "Escaneo agotado",
                     "No se encontró un cooler compatible en ${SCAN_TIMEOUT_MS / 1000} segundos"
                 )
-                stopScan()
                 // Solo encadena reconexiones: un escaneo manual del usuario,
                 // incluso con MAC destino, no debe reconectar por su cuenta.
                 if (scanIsReconnectAttempt) {
@@ -362,7 +369,7 @@ object CoolerBleManager {
         return true
     }
 
-    fun stopScan() {
+    fun stopScan(reason: String = "detenido") {
         if (!isScanning) return
         try {
             @SuppressLint("MissingPermission")
@@ -373,6 +380,7 @@ object CoolerBleManager {
             Log.w(TAG, "Error deteniendo escaneo: ${e.message}")
         } finally {
             isScanning = false
+            recordScanSummary(reason)
             scanTimeoutJob?.cancel()
             scanTimeoutJob = null
             if (_state.value == ConnectionState.SCANNING) {
@@ -466,6 +474,8 @@ object CoolerBleManager {
         discoveryRetryCount = 0
         discoveryTimedOutFlag = false
         discoveryTimeoutReconnectPending = false
+        connectionDiagnosticTimeoutJob?.cancel()
+        connectionDiagnosticTimeoutJob = null
 
         bluetoothGatt = try {
             @Suppress("DEPRECATION")
@@ -487,6 +497,18 @@ object CoolerBleManager {
             _state.value = ConnectionState.DISCONNECTED
             _events.tryEmit(BleEvent.ConnectionFailed("No se pudo iniciar la conexión"))
         }
+        bluetoothGatt?.let { gatt ->
+            connectionDiagnosticTimeoutJob = scope.launch {
+                delay(CONNECTION_DIAGNOSTIC_TIMEOUT_MS)
+                if (bluetoothGatt === gatt && _state.value == ConnectionState.CONNECTING) {
+                    BleDiagnosticLog.recordFailure(
+                        "Conexión GATT sin respuesta",
+                        "Android no confirmó conexión ni desconexión en ${CONNECTION_DIAGNOSTIC_TIMEOUT_MS / 1000} segundos; " +
+                            "modelo=${deviceType.deviceName}"
+                    )
+                }
+            }
+        }
     }
 
     /** Desconexión intencional. Cancela reintentos. */
@@ -504,6 +526,8 @@ object CoolerBleManager {
     }
 
     private fun closeGattInternal() {
+        connectionDiagnosticTimeoutJob?.cancel()
+        connectionDiagnosticTimeoutJob = null
         val gatt = bluetoothGatt
         bluetoothGatt = null
         val device = connectedCoolerDevice
@@ -659,12 +683,32 @@ object CoolerBleManager {
             "BLE [${diagnosticModel()}]: no se pudo $operation; falta la característica $uuid " +
                 "(GATT=${if (bluetoothGatt == null) "desconectado" else "conectado"})",
         )
+        BleDiagnosticLog.record(
+            "Característica GATT ausente",
+            "No se pudo $operation; UUID=$uuid; GATT=${if (bluetoothGatt == null) "desconectado" else "conectado"}",
+            BleDiagnosticLog.Level.WARNING
+        )
     }
 
     private fun logInvalidPayload(characteristic: BluetoothGattCharacteristic, data: ByteArray) {
         Log.w(
             TAG,
             "BLE [${diagnosticModel()}]: payload no válido en ${characteristic.uuid} (${data.size} bytes)",
+        )
+        BleDiagnosticLog.record(
+            "Payload BLE no válido",
+            "característica=${characteristic.uuid}, bytes recibidos=${data.size}",
+            BleDiagnosticLog.Level.WARNING
+        )
+    }
+
+    private fun recordScanSummary(reason: String) {
+        val results = synchronized(scanStatsLock) {
+            scanResultCount.also { scanResultCount = 0 }
+        }
+        BleDiagnosticLog.record(
+            "Escaneo BLE finalizado",
+            "motivo=$reason; resultados de escaneo recibidos=$results"
         )
     }
 
@@ -785,10 +829,18 @@ object CoolerBleManager {
     private fun enqueueOp(op: GattOp): Boolean {
         val gatt = bluetoothGatt ?: run {
             Log.w(TAG, "BLE [${diagnosticModel()}]: operación no encolada sin conexión GATT (${op.label})")
+            BleDiagnosticLog.recordFailure(
+                "Operación GATT",
+                "${op.label} no se pudo encolar porque no hay conexión GATT"
+            )
             return false
         }
         if (appContext?.let { BlePermissionManager.hasBluetoothConnectPermission(it) } != true) {
             Log.w(TAG, "BLE [${diagnosticModel()}]: falta BLUETOOTH_CONNECT para ${op.label}")
+            BleDiagnosticLog.recordFailure(
+                "Permisos Bluetooth",
+                "Falta BLUETOOTH_CONNECT para ${op.label}"
+            )
             return false
         }
         synchronized(opQueueLock) {
@@ -934,6 +986,8 @@ object CoolerBleManager {
                     )
                 }
                 android.bluetooth.BluetoothProfile.STATE_CONNECTED -> {
+                    connectionDiagnosticTimeoutJob?.cancel()
+                    connectionDiagnosticTimeoutJob = null
                     reconnectJob?.cancel()
                     reconnectJob = null
                     discoveryTimeoutReconnectPending = false
@@ -948,6 +1002,11 @@ object CoolerBleManager {
                     )
                     if (status != BluetoothGatt.GATT_SUCCESS) {
                         Log.w(TAG, "BLE [${diagnosticModel()}]: callback CONNECTED con status=$status")
+                        BleDiagnosticLog.record(
+                            "Enlace GATT",
+                            "Android informó conexión con status=$status",
+                            BleDiagnosticLog.Level.WARNING
+                        )
                     }
                     try {
                         @SuppressLint("MissingPermission")
@@ -961,6 +1020,11 @@ object CoolerBleManager {
                                     "Android rechazó la solicitud discoverServices"
                                 )
                             }
+                        } else {
+                            BleDiagnosticLog.recordFailure(
+                                "Permisos Bluetooth",
+                                "No se inició el descubrimiento de servicios porque falta el permiso de conexión"
+                            )
                         }
                     } catch (e: SecurityException) {
                         Log.e(TAG, "BLE [${diagnosticModel()}]: SecurityException iniciando discovery: ${e.message}", e)
@@ -972,6 +1036,8 @@ object CoolerBleManager {
                     scheduleDiscoveryTimeout(gatt)
                 }
                 android.bluetooth.BluetoothProfile.STATE_DISCONNECTED -> {
+                    connectionDiagnosticTimeoutJob?.cancel()
+                    connectionDiagnosticTimeoutJob = null
                     val wasIntentional = status == BluetoothGatt.GATT_SUCCESS
                     // El watchdog ya cerró el GATT, avisó y programó la reconexión.
                     // Repetirlo aquí agotaba el backoff el doble de rápido y emitía un
@@ -1043,6 +1109,7 @@ object CoolerBleManager {
             val services = gatt.services ?: emptyList()
             if (services.isEmpty() && discoveryRetryCount < maxDiscoveryRetries) {
                 discoveryRetryCount++
+                scheduleDiscoveryTimeout(gatt)
                 BleDiagnosticLog.record(
                     "Descubrimiento de servicios",
                     "La respuesta llegó vacía; reintento $discoveryRetryCount/$maxDiscoveryRetries",
@@ -1067,10 +1134,31 @@ object CoolerBleManager {
                                     "Descubrimiento de servicios",
                                     "Android rechazó un reintento discoverServices"
                                 )
+                                if (discoveryRetryCount >= maxDiscoveryRetries) {
+                                    discoveryTimeoutJob?.cancel()
+                                    discoveryTimeoutJob = null
+                                    closeGattInternal()
+                                    _state.value = ConnectionState.DISCONNECTED
+                                    _events.tryEmit(BleEvent.ConnectionFailed("Error descubriendo servicios"))
+                                    scheduleReconnect()
+                                } else {
+                                    scheduleDiscoveryTimeout(gatt)
+                                }
                             }
+                        } else {
+                            BleDiagnosticLog.recordFailure(
+                                "Permisos Bluetooth",
+                                "Se canceló el reintento de descubrimiento por falta del permiso de conexión"
+                            )
+                            scheduleDiscoveryTimeout(gatt)
                         }
                     } catch (e: Exception) {
                         Log.e(TAG, "BLE [${diagnosticModel()}]: excepción reintentando discovery: ${e.message}", e)
+                        BleDiagnosticLog.recordFailure(
+                            "Descubrimiento de servicios",
+                            "Excepción al reintentar discoverServices (${e.javaClass.simpleName})"
+                        )
+                        scheduleDiscoveryTimeout(gatt)
                     }
                 }
                 return
@@ -1139,6 +1227,10 @@ object CoolerBleManager {
                 handleCharacteristicValue(characteristic)
             } else {
                 Log.w(TAG, "BLE [${diagnosticModel()}]: lectura fallida en ${characteristic.uuid} (status=$status)")
+                BleDiagnosticLog.recordFailure(
+                    "Lectura GATT",
+                    "La característica ${characteristic.uuid} devolvió status=$status"
+                )
             }
         }
 
@@ -1168,14 +1260,14 @@ object CoolerBleManager {
     private fun scheduleDiscoveryTimeout(gatt: BluetoothGatt) {
         discoveryTimeoutJob?.cancel()
         discoveryTimeoutJob = scope.launch {
-            delay(DISCOVERY_TIMEOUT_MS)
+            delay(if (discoveryRetryCount > 0) DISCOVERY_RETRY_TIMEOUT_MS else DISCOVERY_TIMEOUT_MS)
             if (!isConnected || fanCharacteristic != null) return@launch
             discoveryTimedOutFlag = true
             discoveryTimeoutReconnectPending = true
             Log.w(TAG, "BLE [${diagnosticModel()}]: timeout de discovery de servicios (${DISCOVERY_TIMEOUT_MS} ms)")
             BleDiagnosticLog.recordFailure(
                 "Descubrimiento de servicios agotado",
-                "No hubo una respuesta válida en ${DISCOVERY_TIMEOUT_MS / 1000} segundos"
+                "No hubo una respuesta válida en ${if (discoveryRetryCount > 0) DISCOVERY_RETRY_TIMEOUT_MS else DISCOVERY_TIMEOUT_MS} segundos"
             )
             try {
                 @Suppress("DEPRECATION")
@@ -1498,6 +1590,11 @@ object CoolerBleManager {
     private fun emitFanSpeed(data: ByteArray) {
         val raw = CoolerFanSpeedCodec.decodeRaw(data) ?: run {
             Log.w(TAG, "BLE [${diagnosticModel()}]: payload de velocidad vacío en ${CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID}")
+            BleDiagnosticLog.record(
+                "Payload BLE no válido",
+                "característica=${CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID}, bytes recibidos=${data.size}",
+                BleDiagnosticLog.Level.WARNING
+            )
             return
         }
         val percent = fanSpeedPercentage(raw)
@@ -1509,6 +1606,11 @@ object CoolerBleManager {
     private fun handleHeatSink8ProStatus(data: ByteArray) {
         val frame = Cooler8ProStatusCodec.decode(data) ?: run {
             Log.w(TAG, "BLE [${diagnosticModel()}]: frame 0x1015 no válido (${data.size} bytes)")
+            BleDiagnosticLog.record(
+                "Frame de estado BLE no válido",
+                "característica=00001015-0000-1000-8000-00805f9b34fb, bytes recibidos=${data.size}",
+                BleDiagnosticLog.Level.WARNING
+            )
             return
         }
         when (frame.mode) {
@@ -1519,12 +1621,22 @@ object CoolerBleManager {
                 val limit = Cooler8ProFanSpeedCodec.decodeLimit(frame.values)
                 if (limit == null) {
                     Log.w(TAG, "BLE [${diagnosticModel()}]: límite de ventilador no válido en frame 0x1015 (modo 7, ${frame.values.size} bytes)")
+                    BleDiagnosticLog.record(
+                        "Frame de estado BLE no válido",
+                        "modo=7, datos recibidos=${frame.values.size} bytes",
+                        BleDiagnosticLog.Level.WARNING
+                    )
                 } else _fanLimitLevel.value = limit
             }
             8 -> {
                 val rpm = CoolerFanSpeedCodec.decodeRpm(frame.values)
                 if (rpm == null) {
                     Log.w(TAG, "BLE [${diagnosticModel()}]: RPM no válidas en frame 0x1015 (modo 8, ${frame.values.size} bytes)")
+                    BleDiagnosticLog.record(
+                        "Frame de estado BLE no válido",
+                        "modo=8, datos recibidos=${frame.values.size} bytes",
+                        BleDiagnosticLog.Level.WARNING
+                    )
                 } else _fanRpm.value = rpm
             }
             9 -> _fanPowerPercent.value = frame.values[0].toInt() and 0xFF
@@ -1532,6 +1644,11 @@ object CoolerBleManager {
                 val event = Cooler8ProStatusCodec.warningEvent(frame.values)
                 if (event == null) {
                     Log.w(TAG, "BLE [${diagnosticModel()}]: evento térmico no válido en frame 0x1015 (modo 10, ${frame.values.size} bytes)")
+                    BleDiagnosticLog.record(
+                        "Frame de estado BLE no válido",
+                        "modo=10, datos recibidos=${frame.values.size} bytes",
+                        BleDiagnosticLog.Level.WARNING
+                    )
                 } else _temperatureWarningEvent.value = event
             }
         }
@@ -1543,6 +1660,9 @@ object CoolerBleManager {
     private val scanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            if (isScanning) {
+                synchronized(scanStatsLock) { scanResultCount++ }
+            }
             val device = result.device
             val deviceName = result.scanRecord?.deviceName ?: try {
                 device.name
@@ -1600,7 +1720,13 @@ object CoolerBleManager {
             // si la UI no pidió MAC concreta, acepta cualquier cooler válido)
             if (_state.value == ConnectionState.SCANNING) {
                 Log.d(TAG, "Cooler encontrado: conectando a ${device.address}")
-                stopScan()
+                BleDiagnosticLog.record(
+                    "Cooler compatible encontrado",
+                    "modelo=${type.deviceName}, RSSI=$rssi dBm, " +
+                        "servicio anunciado=${if (advertisedService) "sí" else "no"}, " +
+                        "subtipo fabricante=${manufacturerSubtype ?: "no disponible"}"
+                )
+                stopScan("cooler compatible encontrado")
                 connect(device, type, rssi)
             }
         }
@@ -1608,6 +1734,7 @@ object CoolerBleManager {
         override fun onScanFailed(errorCode: Int) {
             isScanning = false
             _state.value = ConnectionState.DISCONNECTED
+            recordScanSummary("fallido; código=$errorCode")
             Log.e(TAG, "BLE [${diagnosticModel()}]: escaneo falló (código=$errorCode)")
             BleDiagnosticLog.recordFailure("Escaneo BLE", "Android devolvió el código de error $errorCode")
             _events.tryEmit(BleEvent.ConnectionFailed("Error de escaneo ($errorCode)"))
