@@ -25,8 +25,8 @@ android {
         applicationId = "com.hitomatito.redmagicooler"
         minSdk = 24
         targetSdk = 37
-        versionCode = 9
-        versionName = "1.4.2"
+        versionCode = 10
+        versionName = "1.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -131,6 +131,7 @@ val ndkRoot = providers.provider {
 val rustAbiTargets = mapOf(
     "arm64-v8a" to ("aarch64-linux-android" to "aarch64-linux-android21-clang"),
     "armeabi-v7a" to ("armv7-linux-androideabi" to "armv7a-linux-androideabi21-clang"),
+    "x86" to ("i686-linux-android" to "i686-linux-android21-clang"),
     "x86_64" to ("x86_64-linux-android" to "x86_64-linux-android21-clang"),
 )
 val rustAbiTasks = rustAbiTargets.map { (abi, spec) ->
