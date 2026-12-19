@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".DebugCoolerPreviewActivity"
+            android:exported="true"
+            android:label="Vista simulada de cooler"
+            android:theme="@style/Theme.RedmagiCooler" />
+    </application>
+</manifest>

@@ -82,9 +82,25 @@ import com.hitomatito.redmagicooler.ThermalMonitorManager
 import com.hitomatito.redmagicooler.tempLevelForSignal
 import com.hitomatito.redmagicooler.model.CoolerProfile
 import com.hitomatito.redmagicooler.model.LightEffect
+import com.hitomatito.redmagicooler.model.CoolerTemperatureWarning
+import com.hitomatito.redmagicooler.CoolerDeviceType
+import com.hitomatito.redmagicooler.ble.CoolerBleManager
 import com.hitomatito.redmagicooler.utils.maskMacAddress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+
+/** Estado inyectable para pruebas instrumentadas de la UI, sin periférico BLE. */
+data class CoolerProfileUiStatus(
+    val temperatureWarning: CoolerTemperatureWarning? = null,
+    val overclockingEnabled: Boolean? = null,
+    val coolingEnabled: Boolean? = null,
+    val coolerTemperature: Int? = null,
+    val fanRpm: Int? = null,
+    val fanPower: Int? = null,
+    val fanLimit: Int? = null,
+    val outputLoadStatus: Int? = null,
+    val temperatureWarningEvent: com.hitomatito.redmagicooler.model.CoolerTemperatureWarningEvent? = null,
+)
 
 /**
  * Pantalla de configuración completa para un perfil de cooler específico
@@ -102,6 +118,9 @@ fun ProfileConfigScreen(
     onSetFanSpeed: (Int) -> Unit,
     onToggleAutoMode: () -> Unit,
     onNoisePreferenceChange: (Int) -> Unit,
+    onCoolingEnabledChange: (Boolean) -> Unit,
+    onTemperatureWarningChange: (CoolerTemperatureWarning) -> Unit,
+    onOverclockingChange: (Boolean) -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onDeleteProfile: () -> Unit,
@@ -109,7 +128,8 @@ fun ProfileConfigScreen(
     modifier: Modifier = Modifier,
     connectionFeedback: ConnectionFeedback? = null,
     onDismissError: () -> Unit = {},
-    onErrorAction: (ConnectionRecoveryAction) -> Unit = {}
+    onErrorAction: (ConnectionRecoveryAction) -> Unit = {},
+    statusOverrideForTesting: CoolerProfileUiStatus? = null,
 ) {
     var fanSpeed by remember(profile.fanSpeed) { mutableIntStateOf(profile.fanSpeed) }
     // Contador de solicitudes explícitas (chip/toque en pista): garantiza que
@@ -125,7 +145,33 @@ fun ProfileConfigScreen(
     var showRenameDialog by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf(profile.name) }
     val scrollState = rememberScrollState()
-
+    val managerTemperatureWarning by CoolerBleManager.temperatureWarning.collectAsState()
+    val managerOverclocking by CoolerBleManager.overclockingEnabled.collectAsState()
+    val managerCooling by CoolerBleManager.coolingEnabled.collectAsState()
+    val managerCoolerTemperature by CoolerBleManager.coolerTemperatureCelsius.collectAsState()
+    val managerFanRpm by CoolerBleManager.fanRpm.collectAsState()
+    val managerFanPower by CoolerBleManager.fanPowerPercent.collectAsState()
+    val managerFanLimit by CoolerBleManager.fanLimitLevel.collectAsState()
+    val managerOutputLoadStatus by CoolerBleManager.outputLoadStatus.collectAsState()
+    val managerTemperatureWarningEvent by CoolerBleManager.temperatureWarningEvent.collectAsState()
+    val temperatureWarning = statusOverrideForTesting?.temperatureWarning ?: managerTemperatureWarning
+    val overclockingEnabled = statusOverrideForTesting?.overclockingEnabled ?: managerOverclocking
+    val coolingEnabled = statusOverrideForTesting?.coolingEnabled ?: managerCooling
+    val coolerTemperature = statusOverrideForTesting?.coolerTemperature ?: managerCoolerTemperature
+    val fanRpm = statusOverrideForTesting?.fanRpm ?: managerFanRpm
+    val fanPower = statusOverrideForTesting?.fanPower ?: managerFanPower
+    val fanLimit = statusOverrideForTesting?.fanLimit ?: managerFanLimit
+    val outputLoadStatus = statusOverrideForTesting?.outputLoadStatus ?: managerOutputLoadStatus
+    val temperatureWarningEvent = statusOverrideForTesting?.temperatureWarningEvent ?: managerTemperatureWarningEvent
+    LaunchedEffect(profile.deviceType, profile.isConnected) {
+        if (profile.isConnected) CoolerBleManager.readCoolingSwitch()
+        if (profile.deviceType.supportsOverclocking && profile.isConnected) {
+            CoolerBleManager.readOverclockingMode()
+        }
+        if (profile.deviceType == CoolerDeviceType.JACKET_8_PRO && profile.isConnected) {
+            CoolerBleManager.readTemperatureWarning()
+        }
+    }
     // Reflejar la velocidad que reporta el cooler solo cuando coincide con el
     // último valor enviado (o no hay ninguno pendiente). Las lecturas tardías
     // con otro valor se ignoran para no pisar lo que el usuario acaba de elegir.
@@ -307,13 +353,80 @@ fun ProfileConfigScreen(
                     onDisconnect = onDisconnect
                 )
 
-                // Control RGB (disponible si está conectado)
-                if (profile.isConnected || profile.isAutoMode) {
-                    RgbCard(
-                        profile = profile,
-                        onNavigateToRGB = onNavigateToRGB
-                    )
+                if (profile.isConnected) {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text("Interruptor de enfriamiento", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Activa o desactiva la refrigeración del cooler.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (coolingEnabled == null) {
+                                Text("Leyendo estado del cooler…", modifier = Modifier.padding(top = 8.dp))
+                            } else {
+                                WarningSwitchRow(
+                                    "Refrigeración activada",
+                                    coolingEnabled == true,
+                                    onCoolingEnabledChange,
+                                )
+                            }
+                        }
+                    }
                 }
+
+                // Control RGB disponible si está conectado o en auto.
+                if (profile.isConnected || profile.isAutoMode) {
+                    RgbCard(profile = profile, onNavigateToRGB = onNavigateToRGB)
+                }
+
+            if (profile.deviceType == CoolerDeviceType.JACKET_8_PRO && profile.isConnected) {
+                Cooler8ProDiagnosticsCard(
+                    coolerTemperature = coolerTemperature,
+                    fanRpm = fanRpm,
+                    fanPower = fanPower,
+                    fanLimit = fanLimit,
+                    outputLoadStatus = outputLoadStatus,
+                    temperatureWarningEvent = temperatureWarningEvent,
+                )
+            }
+
+            if (profile.deviceType == CoolerDeviceType.JACKET_8_PRO && profile.isConnected) {
+                temperatureWarning?.let { config ->
+                    TemperatureWarningCard(config, onTemperatureWarningChange)
+                } ?: Card {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text("Leyendo protección térmica del cooler…")
+                    }
+                }
+            }
+
+            if (profile.deviceType.supportsOverclocking && profile.isConnected) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text("Modo de overclock", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Aumenta el rendimiento del cooler.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (overclockingEnabled == null) {
+                            Text("Leyendo estado del cooler…", modifier = Modifier.padding(top = 8.dp))
+                        } else {
+                            WarningSwitchRow(
+                                "Activar overclock",
+                                overclockingEnabled == true,
+                                onOverclockingChange,
+                            )
+                        }
+                    }
+                }
+            }
 
                 // Monitor térmico: el flujo se lee dentro de la tarjeta para que
                 // cada lectura no recomponga el resto de la pantalla.
@@ -351,6 +464,91 @@ fun ProfileConfigScreen(
                 ProfileInfoCard(profile = profile)
             }
         }
+    }
+}
+
+@Composable
+private fun Cooler8ProDiagnosticsCard(
+    coolerTemperature: Int?,
+    fanRpm: Int?,
+    fanPower: Int?,
+    fanLimit: Int?,
+    outputLoadStatus: Int?,
+    temperatureWarningEvent: com.hitomatito.redmagicooler.model.CoolerTemperatureWarningEvent?,
+) {
+    val rows = buildList {
+        coolerTemperature?.let { add("Temperatura indicada por cooler" to "$it °C") }
+        fanRpm?.let { add("Velocidad del ventilador" to "$it RPM") }
+        fanPower?.let { add("Potencia indicada por cooler" to "$it%") }
+        fanLimit?.let { add("Límite de velocidad informado" to "$it de 60") }
+        outputLoadStatus?.let { add("Estado de salida (código)" to "0x%02X".format(it)) }
+        temperatureWarningEvent?.let {
+            add("Aviso térmico del cooler" to "Tipo ${it.type}, evento ${it.eventId}, dato ${it.temperature}")
+        }
+    }
+    if (rows.isEmpty()) return
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Datos reportados por Heat Sink 8 Pro", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Valores del cooler según su propio protocolo; no son sensores del teléfono.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            rows.forEach { (label, value) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Text(value, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TemperatureWarningCard(
+    config: CoolerTemperatureWarning,
+    onChange: (CoolerTemperatureWarning) -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Protección térmica del cooler", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Avisos del Heat Sink 8 Pro. No son las temperaturas del teléfono.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            WarningSwitchRow("Protección activada", config.masterEnabled) {
+                onChange(config.copy(masterEnabled = it, acknowledged = false))
+            }
+            WarningSwitchRow("Aviso por temperatura alta", config.highEnabled) {
+                onChange(config.copy(highEnabled = it, acknowledged = false))
+            }
+            WarningSwitchRow("Aviso por temperatura baja", config.lowEnabled) {
+                onChange(config.copy(lowEnabled = it, acknowledged = false))
+            }
+            Text(
+                "Umbrales recibidos por protocolo: alta ${config.highThresholdCelsius}, baja ${config.lowThresholdCelsius}",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WarningSwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
