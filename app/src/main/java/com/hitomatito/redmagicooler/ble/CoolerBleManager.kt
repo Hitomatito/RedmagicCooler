@@ -22,6 +22,14 @@ import com.hitomatito.redmagicooler.BlePermissionManager
 import com.hitomatito.redmagicooler.model.CoolerBleConstants
 import com.hitomatito.redmagicooler.model.LightEffect
 import com.hitomatito.redmagicooler.model.RGBConfig
+import com.hitomatito.redmagicooler.model.CoolerTemperatureWarning
+import com.hitomatito.redmagicooler.model.CoolerTemperatureWarningCodec
+import com.hitomatito.redmagicooler.model.CoolerOverclockingCodec
+import com.hitomatito.redmagicooler.model.CoolerFanSpeedCodec
+import com.hitomatito.redmagicooler.model.CoolerCoolingSwitchCodec
+import com.hitomatito.redmagicooler.model.Cooler8ProStatusCodec
+import com.hitomatito.redmagicooler.model.CoolerTemperatureWarningEvent
+import com.hitomatito.redmagicooler.model.Cooler8ProFanSpeedCodec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -88,6 +96,25 @@ object CoolerBleManager {
     // -1 = desconocido todavía
     private val _fanSpeedPercent = MutableStateFlow(-1)
     val fanSpeedPercent: StateFlow<Int> = _fanSpeedPercent.asStateFlow()
+    private val _coolingEnabled = MutableStateFlow<Boolean?>(null)
+    val coolingEnabled: StateFlow<Boolean?> = _coolingEnabled.asStateFlow()
+    private val _fanRpm = MutableStateFlow<Int?>(null)
+    val fanRpm: StateFlow<Int?> = _fanRpm.asStateFlow()
+    private val _coolerTemperatureCelsius = MutableStateFlow<Int?>(null)
+    val coolerTemperatureCelsius: StateFlow<Int?> = _coolerTemperatureCelsius.asStateFlow()
+    private val _fanPowerPercent = MutableStateFlow<Int?>(null)
+    val fanPowerPercent: StateFlow<Int?> = _fanPowerPercent.asStateFlow()
+    private val _fanLimitLevel = MutableStateFlow<Int?>(null)
+    val fanLimitLevel: StateFlow<Int?> = _fanLimitLevel.asStateFlow()
+    private val _outputLoadStatus = MutableStateFlow<Int?>(null)
+    val outputLoadStatus: StateFlow<Int?> = _outputLoadStatus.asStateFlow()
+    private val _temperatureWarningEvent = MutableStateFlow<CoolerTemperatureWarningEvent?>(null)
+    val temperatureWarningEvent: StateFlow<CoolerTemperatureWarningEvent?> = _temperatureWarningEvent.asStateFlow()
+
+    private val _temperatureWarning = MutableStateFlow<CoolerTemperatureWarning?>(null)
+    val temperatureWarning: StateFlow<CoolerTemperatureWarning?> = _temperatureWarning.asStateFlow()
+    private val _overclockingEnabled = MutableStateFlow<Boolean?>(null)
+    val overclockingEnabled: StateFlow<Boolean?> = _overclockingEnabled.asStateFlow()
 
     private val _events = MutableSharedFlow<BleEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<BleEvent> = _events.asSharedFlow()
@@ -110,12 +137,22 @@ object CoolerBleManager {
 
     @Volatile
     private var fanCharacteristic: BluetoothGattCharacteristic? = null
+    private var coolingSwitchCharacteristic: BluetoothGattCharacteristic? = null
+    private var reportedFanSpeedCharacteristic: BluetoothGattCharacteristic? = null
+    private var legacyFanRpmCharacteristic: BluetoothGattCharacteristic? = null
+    private var fanPowerCharacteristic: BluetoothGattCharacteristic? = null
+    private var legacyFanPowerCharacteristic: BluetoothGattCharacteristic? = null
     @Volatile
     private var lightCharacteristic: BluetoothGattCharacteristic? = null
     @Volatile
     private var autoModeCharacteristic: BluetoothGattCharacteristic? = null
     @Volatile
     private var temperatureCharacteristic: BluetoothGattCharacteristic? = null
+    private var coolerTemperatureCharacteristic: BluetoothGattCharacteristic? = null
+    @Volatile
+    private var temperatureWarningCharacteristic: BluetoothGattCharacteristic? = null
+    @Volatile
+    private var overclockingCharacteristic: BluetoothGattCharacteristic? = null
 
     // ------------------------------------------------ cola de operaciones GATT
     // Un solo op en vuelo: Android descarta escrituras si se lanzan en ráfaga
@@ -374,7 +411,7 @@ object CoolerBleManager {
         val device = try {
             adapter.getRemoteDevice(macAddress)
         } catch (e: Exception) {
-            Log.e(TAG, "Dirección MAC inválida: $macAddress")
+            Log.e(TAG, "BLE [${deviceType.deviceName}]: dirección del dispositivo no válida", e)
             BleDiagnosticLog.recordFailure(
                 "Conexión GATT",
                 "La dirección guardada no es válida (${e.javaClass.simpleName})"
@@ -477,7 +514,7 @@ object CoolerBleManager {
         try {
             gatt?.let { BleConnectionHelper.safeCloseGatt(it, TAG) }
         } catch (e: Exception) {
-            Log.w(TAG, "Error cerrando GATT: ${e.message}")
+            Log.w(TAG, "BLE [${device?.deviceType?.deviceName ?: "modelo no identificado"}]: error cerrando GATT: ${e.message}", e)
         }
         if (device != null) {
             Log.d(TAG, "GATT cerrado (${device.address})")
@@ -486,9 +523,26 @@ object CoolerBleManager {
 
     private fun clearCharacteristics() {
         fanCharacteristic = null
+        coolingSwitchCharacteristic = null
+        reportedFanSpeedCharacteristic = null
+        legacyFanRpmCharacteristic = null
+        fanPowerCharacteristic = null
+        legacyFanPowerCharacteristic = null
         lightCharacteristic = null
         autoModeCharacteristic = null
         temperatureCharacteristic = null
+        coolerTemperatureCharacteristic = null
+        temperatureWarningCharacteristic = null
+        overclockingCharacteristic = null
+        _temperatureWarning.value = null
+        _overclockingEnabled.value = null
+        _coolingEnabled.value = null
+        _fanRpm.value = null
+        _coolerTemperatureCelsius.value = null
+        _fanPowerPercent.value = null
+        _fanLimitLevel.value = null
+        _outputLoadStatus.value = null
+        _temperatureWarningEvent.value = null
         _fanSpeedPercent.value = -1
         discoveryTimeoutJob?.cancel()
         discoveryTimeoutJob = null
@@ -563,17 +617,89 @@ object CoolerBleManager {
 
     /** Escribe la velocidad (0-100 %). Devuelve true si se encoló la escritura. */
     fun setFanSpeed(percent: Int): Boolean {
-        val characteristic = fanCharacteristic ?: return false
-        val raw = com.hitomatito.redmagicooler.model.CoolerBleConstants
-            .percentageToRaw(percent.coerceIn(0, 100))
+        val characteristic = fanCharacteristic ?: run {
+            logMissingCharacteristic("cambiar velocidad del ventilador", CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID.toString())
+            return false
+        }
+        val raw = rawFanSpeedFor(percent)
         return enqueueOp(
             WriteCharacteristicOp(characteristic, byteArrayOf(raw.toByte()), "fan speed $percent%")
         )
     }
 
+    /** Velocidad equivalente tras aplicar el límite y los niveles informados por el 8 Pro. */
+    fun normalizedFanSpeedPercent(percent: Int): Int =
+        fanSpeedPercentage(rawFanSpeedFor(percent))
+
+    fun fanSpeedRawValue(percent: Int): Int = rawFanSpeedFor(percent)
+
+    private fun fanSpeedPercentage(raw: Int): Int =
+        if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+            Cooler8ProFanSpeedCodec.percentage(raw)
+        } else {
+            CoolerBleConstants.rawToPercentage(raw)
+        }
+
+    private fun rawFanSpeedFor(percent: Int): Int =
+        if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+            Cooler8ProFanSpeedCodec.rawForPercentage(percent, _fanLimitLevel.value)
+        } else {
+            CoolerBleConstants.percentageToRaw(percent)
+        }
+
+    /** Identifica el modelo sin registrar direcciones MAC en los diagnósticos. */
+    private fun diagnosticModel(): String =
+        connectedCoolerDevice?.deviceType?.deviceName
+            ?: scanTargetType?.deviceName
+            ?: "modelo no identificado"
+
+    private fun logMissingCharacteristic(operation: String, uuid: String) {
+        Log.w(
+            TAG,
+            "BLE [${diagnosticModel()}]: no se pudo $operation; falta la característica $uuid " +
+                "(GATT=${if (bluetoothGatt == null) "desconectado" else "conectado"})",
+        )
+    }
+
+    private fun logInvalidPayload(characteristic: BluetoothGattCharacteristic, data: ByteArray) {
+        Log.w(
+            TAG,
+            "BLE [${diagnosticModel()}]: payload no válido en ${characteristic.uuid} (${data.size} bytes)",
+        )
+    }
+
+    /** Lee el estado del interruptor de enfriamiento común a los coolers. */
+    fun readCoolingSwitch(): Boolean {
+        val characteristic = coolingSwitchCharacteristic ?: run {
+            logMissingCharacteristic("leer el interruptor de enfriamiento", "00001011-0000-1000-8000-00805f9b34fb")
+            return false
+        }
+        return enqueueOp(ReadCharacteristicOp(characteristic, "leer interruptor de enfriamiento"))
+    }
+
+    /** Cambia el interruptor de enfriamiento con los bytes oficiales 0x02/0x03. */
+    fun setCoolingEnabled(enabled: Boolean): Boolean {
+        val characteristic = coolingSwitchCharacteristic ?: run {
+            logMissingCharacteristic("cambiar el interruptor de enfriamiento", "00001011-0000-1000-8000-00805f9b34fb")
+            return false
+        }
+        val enqueued = enqueueOp(
+            WriteCharacteristicOp(
+                characteristic,
+                byteArrayOf(CoolerCoolingSwitchCodec.command(enabled)),
+                "interruptor de enfriamiento ${if (enabled) "on" else "off"}",
+            ),
+        )
+        if (enqueued) _coolingEnabled.value = enabled
+        return enqueued
+    }
+
     /** Escribe un comando RGB [efecto][R][G][B]. Devuelve true si se encoló. */
     fun setRGBLight(effect: LightEffect, red: Int = 0, green: Int = 0, blue: Int = 0): Boolean {
-        val characteristic = lightCharacteristic ?: return false
+        val characteristic = lightCharacteristic ?: run {
+            logMissingCharacteristic("cambiar RGB", CoolerBleConstants.LIGHT_CONTROL_UUID.toString())
+            return false
+        }
         val command = byteArrayOf(
             effect.code,
             red.toByte(),
@@ -590,17 +716,79 @@ object CoolerBleManager {
      * Devuelve true si se encoló.
      */
     fun setAutoMode(command: Byte = CoolerBleConstants.AUTO_MODE_COMMAND): Boolean {
-        val characteristic = autoModeCharacteristic ?: return false
+        val characteristic = autoModeCharacteristic ?: run {
+            logMissingCharacteristic("cambiar el modo automático", CoolerBleConstants.AUTO_MODE_CONTROL_UUID.toString())
+            return false
+        }
         return enqueueOp(
             WriteCharacteristicOp(characteristic, byteArrayOf(command), "auto mode 0x%02x".format(command))
         )
     }
 
+    /** Lee la configuración de alertas exclusiva del Heat Sink 8 Pro por 0x101F. */
+    fun readTemperatureWarning(): Boolean {
+        if (connectedCoolerDevice?.deviceType != CoolerDeviceType.JACKET_8_PRO) return false
+        val characteristic = temperatureWarningCharacteristic ?: run {
+            logMissingCharacteristic("leer protección térmica del Heat Sink 8 Pro", "0000101f-0000-1000-8000-00805f9b34fb")
+            return false
+        }
+        return enqueueOp(ReadCharacteristicOp(characteristic, "leer alertas temperatura 8 Pro"))
+    }
+
+    /** Escribe la configuración de protección del Heat Sink 8 Pro por 0x101F. */
+    fun writeTemperatureWarning(config: CoolerTemperatureWarning): Boolean {
+        if (connectedCoolerDevice?.deviceType != CoolerDeviceType.JACKET_8_PRO) return false
+        val characteristic = temperatureWarningCharacteristic ?: run {
+            logMissingCharacteristic("configurar protección térmica del Heat Sink 8 Pro", "0000101f-0000-1000-8000-00805f9b34fb")
+            return false
+        }
+        val enqueued = enqueueOp(
+            WriteCharacteristicOp(
+                characteristic,
+                CoolerTemperatureWarningCodec.encodeConfiguration(config),
+                "configurar alertas temperatura 8 Pro",
+            ),
+        )
+        if (enqueued) _temperatureWarning.value = config
+        return enqueued
+    }
+
+    /** Lee el modo de overclock del Heat Sink 8 Pro mediante 0x1017. */
+    fun readOverclockingMode(): Boolean {
+        if (connectedCoolerDevice?.deviceType?.supportsOverclocking != true) return false
+        val characteristic = overclockingCharacteristic ?: run {
+            logMissingCharacteristic("leer overclock", "00001017-0000-1000-8000-00805f9b34fb")
+            return false
+        }
+        return enqueueOp(ReadCharacteristicOp(characteristic, "leer overclock 8 Pro"))
+    }
+
+    /** Escribe el modo de overclock según los bytes oficiales 0x01/0x00. */
+    fun setOverclockingMode(enabled: Boolean): Boolean {
+        if (connectedCoolerDevice?.deviceType?.supportsOverclocking != true) return false
+        val characteristic = overclockingCharacteristic ?: run {
+            logMissingCharacteristic("cambiar overclock", "00001017-0000-1000-8000-00805f9b34fb")
+            return false
+        }
+        val enqueued = enqueueOp(
+            WriteCharacteristicOp(
+                characteristic,
+                byteArrayOf(CoolerOverclockingCodec.command(enabled)),
+                "overclock 8 Pro ${if (enabled) "on" else "off"}",
+            ),
+        )
+        if (enqueued) _overclockingEnabled.value = enabled
+        return enqueued
+    }
+
     /** Encola una operación en la cola FIFO del GATT. Devuelve false si no hay conexión. */
     private fun enqueueOp(op: GattOp): Boolean {
-        val gatt = bluetoothGatt ?: return false
+        val gatt = bluetoothGatt ?: run {
+            Log.w(TAG, "BLE [${diagnosticModel()}]: operación no encolada sin conexión GATT (${op.label})")
+            return false
+        }
         if (appContext?.let { BlePermissionManager.hasBluetoothConnectPermission(it) } != true) {
-            Log.w(TAG, "Sin permiso BLUETOOTH_CONNECT para ${op.label}")
+            Log.w(TAG, "BLE [${diagnosticModel()}]: falta BLUETOOTH_CONNECT para ${op.label}")
             return false
         }
         synchronized(opQueueLock) {
@@ -626,20 +814,20 @@ object CoolerBleManager {
         val ok = try {
             op.execute(gatt)
         } catch (e: android.os.DeadObjectException) {
-            Log.e(TAG, "DeadObjectException en ${op.label}")
+            Log.e(TAG, "BLE [${diagnosticModel()}]: DeadObjectException en ${op.label}", e)
             // La op actual se descarta; el estado se limpia en handleDeadObjectException()
             handleDeadObjectException()
             false
         } catch (e: SecurityException) {
-            Log.e(TAG, "SecurityException en ${op.label}: ${e.message}")
+            Log.e(TAG, "BLE [${diagnosticModel()}]: SecurityException en ${op.label}: ${e.message}", e)
             false
         } catch (e: Exception) {
-            Log.e(TAG, "Error en op GATT ${op.label}: ${e.message}")
+            Log.e(TAG, "BLE [${diagnosticModel()}]: error en op GATT ${op.label}: ${e.message}", e)
             false
         }
 
         if (!ok) {
-            Log.w(TAG, "Op GATT descartada o fallida: ${op.label} (avanzando cola)")
+            Log.w(TAG, "BLE [${diagnosticModel()}]: op GATT descartada o fallida: ${op.label} (avanzando cola)")
             BleDiagnosticLog.recordFailure(
                 "Operación GATT",
                 "${op.label} no pudo iniciarse o fue descartada"
@@ -656,7 +844,7 @@ object CoolerBleManager {
             opTimeoutJob = scope.launch {
                 delay(OP_TIMEOUT_MS)
                 if (opInProgress) {
-                    Log.w(TAG, "Timeout de op GATT (${op.label}); forzando avance")
+                    Log.w(TAG, "BLE [${diagnosticModel()}]: timeout de op GATT (${op.label}); se fuerza avance")
                     BleDiagnosticLog.recordFailure(
                         "Timeout de operación GATT",
                         "${op.label} no recibió callback en ${OP_TIMEOUT_MS / 1000} segundos"
@@ -727,7 +915,10 @@ object CoolerBleManager {
 
     /** Lee la velocidad actual del ventilador. La respuesta llega como evento FanSpeedChanged. */
     fun readFanSpeed(): Boolean {
-        val characteristic = fanCharacteristic ?: return false
+        val characteristic = fanCharacteristic ?: run {
+            logMissingCharacteristic("leer velocidad del ventilador", CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID.toString())
+            return false
+        }
         return enqueueOp(ReadCharacteristicOp(characteristic, "leer fan speed"))
     }
 
@@ -755,12 +946,16 @@ object CoolerBleManager {
                         "Enlace GATT establecido",
                         "Android confirmó la conexión; se inicia el descubrimiento de servicios"
                     )
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        Log.w(TAG, "BLE [${diagnosticModel()}]: callback CONNECTED con status=$status")
+                    }
                     try {
                         @SuppressLint("MissingPermission")
                         if (appContext?.let { BlePermissionManager.hasBluetoothConnectPermission(it) } == true) {
                             // Sin bonding: el cooler funciona sin emparejamiento (como la app oficial)
                             val started = gatt.discoverServices()
                             if (!started) {
+                                Log.w(TAG, "BLE [${diagnosticModel()}]: Android rechazó iniciar discovery de servicios")
                                 BleDiagnosticLog.recordFailure(
                                     "Descubrimiento de servicios",
                                     "Android rechazó la solicitud discoverServices"
@@ -768,7 +963,7 @@ object CoolerBleManager {
                             }
                         }
                     } catch (e: SecurityException) {
-                        Log.e(TAG, "Error discoverServices: ${e.message}")
+                        Log.e(TAG, "BLE [${diagnosticModel()}]: SecurityException iniciando discovery: ${e.message}", e)
                         BleDiagnosticLog.recordFailure(
                             "Descubrimiento de servicios",
                             "Android denegó discoverServices por permiso (${e.javaClass.simpleName})"
@@ -783,11 +978,12 @@ object CoolerBleManager {
                     // segundo Disconnected con willReconnect=false (p. ej. status 22).
                     val watchdogHandled = discoveryTimeoutReconnectPending
                     discoveryTimeoutReconnectPending = false
-                    Log.d(TAG, "Desconectado (status=$status, watchdog=$watchdogHandled)")
                     if (!watchdogHandled) {
-                        if (status == BluetoothGatt.GATT_SUCCESS) {
+                        if (wasIntentional) {
+                            Log.d(TAG, "Desconexión intencional (status=$status)")
                             BleDiagnosticLog.record("Enlace GATT cerrado", "Desconexión intencional confirmada")
                         } else {
+                            Log.w(TAG, "BLE [${diagnosticModel()}]: desconexión inesperada (status=$status, watchdog=$watchdogHandled)")
                             BleDiagnosticLog.recordFailure(
                                 "Desconexión GATT",
                                 "El enlace se desconectó con status=$status"
@@ -831,7 +1027,7 @@ object CoolerBleManager {
                 return
             }
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.e(TAG, "Error descubriendo servicios: $status")
+                Log.e(TAG, "BLE [${diagnosticModel()}]: discovery de servicios falló (status=$status)")
                 BleDiagnosticLog.recordFailure(
                     "Descubrimiento de servicios",
                     "Android devolvió status=$status"
@@ -866,6 +1062,7 @@ object CoolerBleManager {
                                 if (started) BleDiagnosticLog.Level.INFO else BleDiagnosticLog.Level.WARNING
                             )
                             if (!started) {
+                                Log.w(TAG, "BLE [${diagnosticModel()}]: Android rechazó reintentar discovery")
                                 BleDiagnosticLog.recordFailure(
                                     "Descubrimiento de servicios",
                                     "Android rechazó un reintento discoverServices"
@@ -873,7 +1070,7 @@ object CoolerBleManager {
                             }
                         }
                     } catch (e: Exception) {
-                        Log.e(TAG, "Error en reintento de discovery: ${e.message}")
+                        Log.e(TAG, "BLE [${diagnosticModel()}]: excepción reintentando discovery: ${e.message}", e)
                     }
                 }
                 return
@@ -894,7 +1091,7 @@ object CoolerBleManager {
                 return
             }
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.w(TAG, "writeCharacteristic status=$status")
+                Log.w(TAG, "BLE [${diagnosticModel()}]: escritura fallida en ${characteristic.uuid} (status=$status)")
                 BleDiagnosticLog.recordFailure(
                     "Escritura GATT",
                     "La característica ${characteristic.uuid} devolvió status=$status"
@@ -915,7 +1112,7 @@ object CoolerBleManager {
             status: Int
         ) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.w(TAG, "writeDescriptor status=$status")
+                Log.w(TAG, "BLE [${diagnosticModel()}]: escritura de descriptor ${descriptor.uuid} fallida (status=$status)")
                 BleDiagnosticLog.recordFailure(
                     "Descriptor GATT",
                     "El descriptor ${descriptor.uuid} devolvió status=$status"
@@ -933,8 +1130,16 @@ object CoolerBleManager {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            if (gatt !== bluetoothGatt) {
+                Log.d(TAG, "Callback de lectura de un GATT cerrado; ignorado")
+                return
+            }
             completeOp { it.completedByValue(characteristic) }
-            handleCharacteristicValue(characteristic)
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                handleCharacteristicValue(characteristic)
+            } else {
+                Log.w(TAG, "BLE [${diagnosticModel()}]: lectura fallida en ${characteristic.uuid} (status=$status)")
+            }
         }
 
         @Deprecated("Deprecated in API 33")
@@ -967,7 +1172,7 @@ object CoolerBleManager {
             if (!isConnected || fanCharacteristic != null) return@launch
             discoveryTimedOutFlag = true
             discoveryTimeoutReconnectPending = true
-            Log.w(TAG, "Timeout de discovery de servicios ($DISCOVERY_TIMEOUT_MS ms)")
+            Log.w(TAG, "BLE [${diagnosticModel()}]: timeout de discovery de servicios (${DISCOVERY_TIMEOUT_MS} ms)")
             BleDiagnosticLog.recordFailure(
                 "Descubrimiento de servicios agotado",
                 "No hubo una respuesta válida en ${DISCOVERY_TIMEOUT_MS / 1000} segundos"
@@ -976,7 +1181,7 @@ object CoolerBleManager {
                 @Suppress("DEPRECATION")
                 BleConnectionHelper.safeCloseGatt(gatt, TAG)
             } catch (e: Exception) {
-                Log.w(TAG, "Error cerrando GATT tras timeout: ${e.message}")
+                Log.w(TAG, "BLE [${diagnosticModel()}]: error cerrando GATT tras timeout: ${e.message}", e)
             }
             bluetoothGatt = null
             isConnected = false
@@ -1003,13 +1208,45 @@ object CoolerBleManager {
 
         val fanService = gatt.getService(CoolerBleConstants.FAN_SERVICE_UUID)
         if (fanService != null) {
+            coolingSwitchCharacteristic = fanService.getCharacteristic(
+                UUID.fromString("00001011-0000-1000-8000-00805f9b34fb"),
+            )
             fanCharacteristic = fanService.getCharacteristic(CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID)
             lightCharacteristic = fanService.getCharacteristic(CoolerBleConstants.LIGHT_CONTROL_UUID)
             autoModeCharacteristic = fanService.getCharacteristic(CoolerBleConstants.AUTO_MODE_CONTROL_UUID)
             temperatureCharacteristic = fanService.getCharacteristic(CoolerBleConstants.TEMPERATURE_NOTIFICATION_UUID)
+            if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                coolerTemperatureCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("00001014-0000-1000-8000-00805f9b34fb"),
+                )
+                reportedFanSpeedCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("0000101c-0000-1000-8000-00805f9b34fb"),
+                )
+                legacyFanRpmCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("00001019-0000-1000-8000-00805f9b34fb"),
+                )
+                fanPowerCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("0000101d-0000-1000-8000-00805f9b34fb"),
+                )
+                legacyFanPowerCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("0000101a-0000-1000-8000-00805f9b34fb"),
+                )
+                temperatureWarningCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("0000101f-0000-1000-8000-00805f9b34fb"),
+                )
+            }
+            if (connectedCoolerDevice?.deviceType?.supportsOverclocking == true) {
+                overclockingCharacteristic = fanService.getCharacteristic(
+                    UUID.fromString("00001017-0000-1000-8000-00805f9b34fb"),
+                )
+            }
         } else {
             // Fallback: buscar en todos los servicios
+            Log.w(TAG, "BLE [${diagnosticModel()}]: servicio fan ${CoolerBleConstants.FAN_SERVICE_UUID} ausente; buscando características en todos los servicios")
             for (service in services) {
+                service.getCharacteristic(UUID.fromString("00001011-0000-1000-8000-00805f9b34fb"))?.let {
+                    coolingSwitchCharacteristic = it
+                }
                 service.getCharacteristic(CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID)?.let {
                     fanCharacteristic = it
                 }
@@ -1022,12 +1259,41 @@ object CoolerBleManager {
                 service.getCharacteristic(CoolerBleConstants.TEMPERATURE_NOTIFICATION_UUID)?.let {
                     temperatureCharacteristic = it
                 }
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    service.getCharacteristic(UUID.fromString("00001014-0000-1000-8000-00805f9b34fb"))?.let {
+                        coolerTemperatureCharacteristic = it
+                    }
+                    service.getCharacteristic(UUID.fromString("0000101c-0000-1000-8000-00805f9b34fb"))?.let {
+                        reportedFanSpeedCharacteristic = it
+                    }
+                    service.getCharacteristic(UUID.fromString("00001019-0000-1000-8000-00805f9b34fb"))?.let {
+                        legacyFanRpmCharacteristic = it
+                    }
+                    service.getCharacteristic(UUID.fromString("0000101d-0000-1000-8000-00805f9b34fb"))?.let {
+                        fanPowerCharacteristic = it
+                    }
+                    service.getCharacteristic(UUID.fromString("0000101a-0000-1000-8000-00805f9b34fb"))?.let {
+                        legacyFanPowerCharacteristic = it
+                    }
+                    service.getCharacteristic(UUID.fromString("0000101f-0000-1000-8000-00805f9b34fb"))?.let {
+                        temperatureWarningCharacteristic = it
+                    }
+                }
+                if (connectedCoolerDevice?.deviceType?.supportsOverclocking == true) {
+                    service.getCharacteristic(UUID.fromString("00001017-0000-1000-8000-00805f9b34fb"))?.let {
+                        overclockingCharacteristic = it
+                    }
+                }
                 if (fanCharacteristic != null && lightCharacteristic != null) break
             }
         }
 
         if (fanCharacteristic == null) {
-            Log.e(TAG, "Fan characteristic NO encontrada en ningún servicio")
+            Log.e(
+                TAG,
+                "BLE [${diagnosticModel()}]: falta característica obligatoria de ventilador " +
+                    "${CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID}; servicios=${services.map { it.uuid }}"
+            )
             BleDiagnosticLog.recordFailure(
                 "Servicio del cooler no reconocido",
                 "No se encontró la característica de velocidad; servicios recibidos: ${serviceSummary.ifBlank { "ninguno" }}"
@@ -1039,6 +1305,37 @@ object CoolerBleManager {
             // se queda muerto y el modo auto deja de supervisar el cooler.
             scheduleReconnect()
             return
+        }
+
+        val model = connectedCoolerDevice?.deviceType
+        if (coolingSwitchCharacteristic == null) {
+            logMissingCharacteristic("inicializar interruptor de enfriamiento", "00001011-0000-1000-8000-00805f9b34fb")
+        }
+        if (lightCharacteristic == null) {
+            logMissingCharacteristic("inicializar control RGB", CoolerBleConstants.LIGHT_CONTROL_UUID.toString())
+        }
+        if (autoModeCharacteristic == null) {
+            logMissingCharacteristic("inicializar modo automático", CoolerBleConstants.AUTO_MODE_CONTROL_UUID.toString())
+        }
+        if (model?.supportsOverclocking == true && overclockingCharacteristic == null) {
+            logMissingCharacteristic("inicializar overclock", "00001017-0000-1000-8000-00805f9b34fb")
+        }
+        if (model == CoolerDeviceType.JACKET_8_PRO) {
+            if (coolerTemperatureCharacteristic == null) {
+                logMissingCharacteristic("inicializar temperatura del Heat Sink 8 Pro", "00001014-0000-1000-8000-00805f9b34fb")
+            }
+            if (temperatureCharacteristic == null) {
+                logMissingCharacteristic("inicializar canal de estado del Heat Sink 8 Pro", "00001015-0000-1000-8000-00805f9b34fb")
+            }
+            if (temperatureWarningCharacteristic == null) {
+                logMissingCharacteristic("inicializar protección térmica del Heat Sink 8 Pro", "0000101f-0000-1000-8000-00805f9b34fb")
+            }
+            if (reportedFanSpeedCharacteristic == null && legacyFanRpmCharacteristic == null) {
+                logMissingCharacteristic("inicializar lectura de RPM del Heat Sink 8 Pro", "0000101c/00001019")
+            }
+            if (fanPowerCharacteristic == null && legacyFanPowerCharacteristic == null) {
+                logMissingCharacteristic("inicializar lectura de potencia del Heat Sink 8 Pro", "0000101d/0000101a")
+            }
         }
 
         Log.i(TAG, "═══════════════════════════════════════════════")
@@ -1056,7 +1353,25 @@ object CoolerBleManager {
         // una operación GATT a la vez sin necesidad de delays artificiales.
         enableNotifications(gatt, temperatureCharacteristic)
         enableNotifications(gatt, fanCharacteristic)
+        coolingSwitchCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer interruptor de enfriamiento inicial"))
+        }
         enqueueOp(ReadCharacteristicOp(fanCharacteristic!!, "leer fan speed inicial"))
+        reportedFanSpeedCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer velocidad reportada 8 Pro"))
+        }
+        legacyFanRpmCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer RPM 8 Pro"))
+        }
+        legacyFanPowerCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer potencia de ventilador 8 Pro"))
+        }
+        fanPowerCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer potencia actualizada 8 Pro"))
+        }
+        coolerTemperatureCharacteristic?.let {
+            enqueueOp(ReadCharacteristicOp(it, "leer temperatura reportada 8 Pro"))
+        }
         connectedCoolerDevice?.let { device ->
             _events.tryEmit(BleEvent.Connected(device))
         }
@@ -1073,6 +1388,9 @@ object CoolerBleManager {
                 "configuración local para ${characteristic.uuid}: ${if (ok) "correcta" else "rechazada"}",
                 if (ok) BleDiagnosticLog.Level.INFO else BleDiagnosticLog.Level.WARNING
             )
+            if (!ok) {
+                Log.w(TAG, "BLE [${diagnosticModel()}]: Android rechazó activar notificaciones en ${characteristic.uuid}")
+            }
             val cccd = characteristic.getDescriptor(UUID.fromString(CCCD_UUID))
             if (cccd != null) {
                 // La escritura del CCCD entra en la cola FIFO (respeta el op en vuelo)
@@ -1084,7 +1402,7 @@ object CoolerBleManager {
                     )
                 )
             } else {
-                Log.w(TAG, "CCCD no encontrado en ${characteristic.uuid}")
+                Log.w(TAG, "BLE [${diagnosticModel()}]: CCCD ausente en ${characteristic.uuid}; no se podrán recibir notificaciones")
                 BleDiagnosticLog.record(
                     "Notificaciones GATT",
                     "No se encontró el CCCD en ${characteristic.uuid}",
@@ -1092,13 +1410,13 @@ object CoolerBleManager {
                 )
             }
         } catch (e: SecurityException) {
-            Log.e(TAG, "SecurityException habilitando notificaciones: ${e.message}")
+            Log.e(TAG, "BLE [${diagnosticModel()}]: SecurityException habilitando notificaciones: ${e.message}", e)
             BleDiagnosticLog.recordFailure(
                 "Notificaciones GATT",
                 "Android denegó la configuración (${e.javaClass.simpleName})"
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Error habilitando notificaciones: ${e.message}")
+            Log.e(TAG, "BLE [${diagnosticModel()}]: error habilitando notificaciones: ${e.message}", e)
             BleDiagnosticLog.recordFailure(
                 "Notificaciones GATT",
                 "Falló la configuración (${e.javaClass.simpleName})"
@@ -1108,25 +1426,116 @@ object CoolerBleManager {
 
     private fun handleCharacteristicValue(characteristic: BluetoothGattCharacteristic) {
         @Suppress("DEPRECATION")
-        val data = characteristic.value ?: return
-        if (data.isEmpty()) return
+        val data = characteristic.value ?: byteArrayOf()
+        if (data.isEmpty()) {
+            logInvalidPayload(characteristic, data)
+            return
+        }
         when (characteristic.uuid) {
+            UUID.fromString("00001011-0000-1000-8000-00805f9b34fb") -> {
+                val decoded = CoolerCoolingSwitchCodec.decode(data)
+                if (decoded == null) logInvalidPayload(characteristic, data) else _coolingEnabled.value = decoded
+            }
+            UUID.fromString("00001014-0000-1000-8000-00805f9b34fb") -> {
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    _coolerTemperatureCelsius.value = Cooler8ProStatusCodec.temperatureCelsius(data[0])
+                }
+            }
+            UUID.fromString("00001017-0000-1000-8000-00805f9b34fb") -> {
+                if (connectedCoolerDevice?.deviceType?.supportsOverclocking == true) {
+                    val decoded = CoolerOverclockingCodec.decode(data)
+                    if (decoded == null) logInvalidPayload(characteristic, data) else _overclockingEnabled.value = decoded
+                }
+            }
+            UUID.fromString("0000101f-0000-1000-8000-00805f9b34fb") -> {
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    val decoded = CoolerTemperatureWarningCodec.decode(data)
+                    if (decoded == null) {
+                        logInvalidPayload(characteristic, data)
+                    } else {
+                        _temperatureWarning.value = decoded
+                        Log.d(TAG, "Configuración de alertas térmicas del Heat Sink 8 Pro recibida")
+                    }
+                }
+            }
             CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID -> {
-                val raw = data[0].toInt() and 0xFF
-                val percent = com.hitomatito.redmagicooler.model.CoolerBleConstants.rawToPercentage(raw)
-                _fanSpeedPercent.value = percent
-                _events.tryEmit(BleEvent.FanSpeedChanged(raw, percent))
-                Log.d(TAG, "Fan speed: raw=$raw → $percent%")
+                emitFanSpeed(data)
+            }
+            UUID.fromString("0000101c-0000-1000-8000-00805f9b34fb") -> {
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    val decoded = CoolerFanSpeedCodec.decodeRpm(data)
+                    if (decoded == null) logInvalidPayload(characteristic, data) else _fanRpm.value = decoded
+                }
+            }
+            UUID.fromString("00001019-0000-1000-8000-00805f9b34fb") -> {
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    val decoded = CoolerFanSpeedCodec.decodeRpm(data)
+                    if (decoded == null) logInvalidPayload(characteristic, data) else _fanRpm.value = decoded
+                }
+            }
+            UUID.fromString("0000101a-0000-1000-8000-00805f9b34fb"),
+            UUID.fromString("0000101d-0000-1000-8000-00805f9b34fb"),
+            -> {
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    _fanPowerPercent.value = data[0].toInt() and 0xFF
+                }
             }
             CoolerBleConstants.TEMPERATURE_NOTIFICATION_UUID -> {
-                val raw = data[0].toInt() and 0xFF
-                _events.tryEmit(BleEvent.TemperatureRaw(raw))
-                Log.d(TAG, "Temperature raw: $raw")
+                if (connectedCoolerDevice?.deviceType == CoolerDeviceType.JACKET_8_PRO) {
+                    handleHeatSink8ProStatus(data)
+                } else {
+                    val raw = data[0].toInt() and 0xFF
+                    _events.tryEmit(BleEvent.TemperatureRaw(raw))
+                    Log.d(TAG, "Temperature raw: $raw")
+                }
             }
             else -> {
                 Log.d(TAG, "Notification en ${characteristic.uuid}: ${data.joinToString(" ") { "%02x".format(it) }}")
             }
         }
+    }
+
+    private fun emitFanSpeed(data: ByteArray) {
+        val raw = CoolerFanSpeedCodec.decodeRaw(data) ?: run {
+            Log.w(TAG, "BLE [${diagnosticModel()}]: payload de velocidad vacío en ${CoolerBleConstants.FAN_SPEED_CHARACTERISTIC_UUID}")
+            return
+        }
+        val percent = fanSpeedPercentage(raw)
+        _fanSpeedPercent.value = percent
+        _events.tryEmit(BleEvent.FanSpeedChanged(raw, percent))
+        Log.d(TAG, "Fan speed: raw=$raw → $percent%")
+    }
+
+    private fun handleHeatSink8ProStatus(data: ByteArray) {
+        val frame = Cooler8ProStatusCodec.decode(data) ?: run {
+            Log.w(TAG, "BLE [${diagnosticModel()}]: frame 0x1015 no válido (${data.size} bytes)")
+            return
+        }
+        when (frame.mode) {
+            2 -> emitFanSpeed(byteArrayOf(frame.values[0]))
+            4 -> _coolerTemperatureCelsius.value = Cooler8ProStatusCodec.temperatureCelsius(frame.values[0])
+            5 -> _outputLoadStatus.value = frame.values[0].toInt() and 0xFF
+            7 -> {
+                val limit = Cooler8ProFanSpeedCodec.decodeLimit(frame.values)
+                if (limit == null) {
+                    Log.w(TAG, "BLE [${diagnosticModel()}]: límite de ventilador no válido en frame 0x1015 (modo 7, ${frame.values.size} bytes)")
+                } else _fanLimitLevel.value = limit
+            }
+            8 -> {
+                val rpm = CoolerFanSpeedCodec.decodeRpm(frame.values)
+                if (rpm == null) {
+                    Log.w(TAG, "BLE [${diagnosticModel()}]: RPM no válidas en frame 0x1015 (modo 8, ${frame.values.size} bytes)")
+                } else _fanRpm.value = rpm
+            }
+            9 -> _fanPowerPercent.value = frame.values[0].toInt() and 0xFF
+            10 -> {
+                val event = Cooler8ProStatusCodec.warningEvent(frame.values)
+                if (event == null) {
+                    Log.w(TAG, "BLE [${diagnosticModel()}]: evento térmico no válido en frame 0x1015 (modo 10, ${frame.values.size} bytes)")
+                } else _temperatureWarningEvent.value = event
+            }
+        }
+        Log.d(TAG, "Estado 8 Pro recibido: modo=${frame.mode}")
     }
 
     // ------------------------------------------------ escaneo (callback)
@@ -1199,7 +1608,7 @@ object CoolerBleManager {
         override fun onScanFailed(errorCode: Int) {
             isScanning = false
             _state.value = ConnectionState.DISCONNECTED
-            Log.e(TAG, "Escaneo falló: código $errorCode")
+            Log.e(TAG, "BLE [${diagnosticModel()}]: escaneo falló (código=$errorCode)")
             BleDiagnosticLog.recordFailure("Escaneo BLE", "Android devolvió el código de error $errorCode")
             _events.tryEmit(BleEvent.ConnectionFailed("Error de escaneo ($errorCode)"))
         }
@@ -1212,7 +1621,7 @@ object CoolerBleManager {
         val targetMac = scanTargetMac
         val targetType = scanTargetType
         if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            Log.w(TAG, "Máximo de reintentos de reconexión alcanzado")
+            Log.w(TAG, "BLE [${diagnosticModel()}]: máximo de reintentos de reconexión alcanzado ($MAX_RECONNECT_ATTEMPTS)")
             BleDiagnosticLog.recordFailure(
                 "Reconexión agotada",
                 "Se alcanzó el límite de $MAX_RECONNECT_ATTEMPTS intentos"
@@ -1271,7 +1680,7 @@ object CoolerBleManager {
         val count = if (lastDate == today) prefs.getInt(KEY_DEAD_OBJECT_COUNT, 0) else 0
 
         if (count >= MAX_DEAD_OBJECT_PER_DAY) {
-            Log.e(TAG, "Límite diario de DeadObjectException alcanzado ($MAX_DEAD_OBJECT_PER_DAY)")
+            Log.e(TAG, "BLE [${diagnosticModel()}]: límite diario de DeadObjectException alcanzado ($MAX_DEAD_OBJECT_PER_DAY)")
             BleDiagnosticLog.recordFailure(
                 "Error del enlace Bluetooth",
                 "Se alcanzó el límite diario de recuperaciones DeadObjectException"
@@ -1293,7 +1702,7 @@ object CoolerBleManager {
             putString(KEY_DEAD_OBJECT_DATE, today)
         }
 
-        Log.w(TAG, "DeadObjectException (${count + 1}/$MAX_DEAD_OBJECT_PER_DAY hoy): cerrando GATT y reconectando")
+        Log.w(TAG, "BLE [${diagnosticModel()}]: DeadObjectException (${count + 1}/$MAX_DEAD_OBJECT_PER_DAY hoy); se cierra GATT y se reconecta")
         BleDiagnosticLog.recordFailure(
             "Error del enlace Bluetooth",
             "DeadObjectException al usar GATT; recuperación ${count + 1}/$MAX_DEAD_OBJECT_PER_DAY"

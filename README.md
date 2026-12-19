@@ -46,6 +46,8 @@
 - **Automatic thermal mode** — monitors battery and system thermal sensors and drives the fan in the background with a foreground service.
 - **Noise preference** — balance between silence and cooling in automatic mode.
 - **RGB lighting** — rainbow, breathing, solid color, and off, with a color picker.
+- **Cooling switch** — read and toggle the cooler's own cooling state when connected.
+- **Model specific controls** — overclock mode on generations 3–6 and 8; Heat Sink 8 Pro adds cooler temperature alerts and reported cooler readings.
 - **Multiple cooler profiles** — save, rename, and switch between coolers.
 - **Automatic reconnect** — retries with backoff after a dropped BLE connection.
 - **Connection issue reports** — save a BLE diagnostic report with cooler and phone details, then open a prefilled GitHub issue.
@@ -65,9 +67,10 @@
 | 6 | Heat Sink 6 | Supported by UUID |
 | 6 | Heat Sink 6 Pro | Supported by UUID |
 | 6 | Heat Sink 6 Pro+ | Supported by UUID |
+| 8 | Heat Sink 8 Pro | Supported by UUID |
 
 > [!IMPORTANT]
-> Only the **Heat Sink 5 Pro** has been tested on real hardware. If your model behaves differently, use **Reportar** in the app and attach the generated diagnostic file to the GitHub issue.
+> Only the **Heat Sink 5 Pro** has been tested on real hardware. Support for other models is based on official app analysis and still needs hardware verification. If your model behaves differently, use **Reportar** in the app and attach the generated diagnostic file to the GitHub issue.
 
 <details>
 <summary><strong>Usage</strong></summary>
@@ -119,7 +122,7 @@ The BLE protocol was reverse-engineered from Logcat captures of the official Nub
 | RGB control | `00001013-0000-1000-8000-00805f9b34fb` |
 | Automatic mode control | `00001018-0000-1000-8000-00805f9b34fb` |
 
-Fan speed is sent as a raw value between `40` and `80`, mapped from the UI's 0–100% range. The full list of model-specific manufacturer subtypes lives in [`CoolerDeviceType.kt`](app/src/main/java/com/hitomatito/redmagicooler/CoolerDeviceType.kt).
+Fan speed is sent as a raw value between `40` and `80`, mapped from the UI's 0–100% range. The cooling switch uses `00001011-0000-1000-8000-00805f9b34fb`. Heat Sink 8 Pro additionally reports cooler temperature, fan RPM/power, speed limits, and temperature-warning events; its extra controls are based on static analysis of the official APK and have not been verified on that model's hardware. The full list of model-specific manufacturer subtypes lives in [`CoolerDeviceType.kt`](app/src/main/java/com/hitomatito/redmagicooler/CoolerDeviceType.kt).
 
 > [!WARNING]
 > Firmware updates can change UUIDs or packet formats. If a cooler stops responding after an update, use the in-app report and include the cooler model and phone details. The generated file contains app-level BLE events, not Android system Logcat.
@@ -172,6 +175,10 @@ Some coolers stop answering GATT service discovery after a disconnect: Android t
 **The fan slider is disabled**
 
 Manual fan control is disabled while automatic mode is active. Turn automatic mode off to use the slider or the presets.
+
+**Reporting a cooler compatibility issue**
+
+Include the cooler model, phone model, Android version, the action that failed, and a Logcat capture taken while reproducing it. Filter for the BLE and service tags with `adb logcat -c` before reproducing, then run `adb logcat -d -s CoolerBleManager:W CoolerService:W`. The release build retains warning and error diagnostics; routine debug/info traffic is removed.
 
 </details>
 
